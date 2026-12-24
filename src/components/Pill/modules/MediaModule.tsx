@@ -1,7 +1,7 @@
-import { motion } from "motion/react";
-import { useState, useCallback, useRef, useMemo } from "react";
+import { motion, AnimatePresence } from "motion/react";
+import { useState, useCallback, useRef, useMemo, useEffect, useLayoutEffect, useId } from "react";
 import type { MediaInfo, MediaTimeline, MediaPlaybackInfo } from "../../../hooks/useMediaSession";
-import { microInteractions, gpuLayerHints } from "../animations";
+import { microInteractions, gpuLayerHints, prefersReducedMotion } from "../animations";
 
 // =============================================================================
 // Media Playing Indicator (animated bars for idle/hover)
@@ -88,25 +88,144 @@ function formatTime(ms: number): string {
 interface SeekBarProps {
   timeline: MediaTimeline;
   accentColor?: string;
+  isPlaying?: boolean;
   onSeek: (positionMs: number) => void;
 }
 
-function SeekBar({ timeline, accentColor, onSeek }: SeekBarProps) {
+// Wave seek bar geometry (px)
+const BAR_HEIGHT = 18;
+const WAVE_LENGTH = 20;      // distance between crests
+const WAVE_AMPLITUDE = 3.2;  // crest height while playing (flattens to 0 when paused)
+const WAVE_SPEED_HZ = 1.1;   // crests per second travelling toward the thumb
+const THUMB_GAP = 5;         // space between the lines and the thumb
+const STROKE = 3;
+
+/**
+ * Seek bar whose played portion is a travelling sine wave. While playing the wave
+ * flows toward the thumb; on pause it eases flat into a straight line. Progress is
+ * interpolated between polls (~600ms apart) so the thumb glides instead of jumping.
+ *
+ * Drawing happens in a requestAnimationFrame loop that writes SVG attributes via refs
+ * (no React re-render per frame), and the loop stops once paused and settled.
+ */
+function SeekBar({ timeline, accentColor, isPlaying = false, onSeek }: SeekBarProps) {
+  const accent = accentColor || "#3B82F6";
+  const gradientId = useId().replace(/:/g, "");
   const [isDragging, setIsDragging] = useState(false);
   const [dragPosition, setDragPosition] = useState(0);
+  const [width, setWidth] = useState(0);
   const barRef = useRef<HTMLDivElement>(null);
+  const playedRef = useRef<SVGPathElement>(null);
+  const restRef = useRef<SVGLineElement>(null);
+  const thumbRef = useRef<SVGGElement>(null);
 
-  const progress = isDragging
-    ? dragPosition
-    : timeline.durationMs > 0
-    ? timeline.positionMs / timeline.durationMs
-    : 0;
+  // Track the bar's pixel width (the wave is drawn in real pixels so it never stretches).
+  useLayoutEffect(() => {
+    const el = barRef.current;
+    if (!el) return;
+    const update = () => setWidth(el.getBoundingClientRect().width);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Everything the animation loop reads, refreshed every render.
+  const receivedAtRef = useRef(performance.now());
+  useEffect(() => {
+    receivedAtRef.current = performance.now();
+  }, [timeline.positionMs]);
+  const liveRef = useRef({ positionMs: 0, durationMs: 0, isPlaying, isDragging, dragPosition, width });
+  liveRef.current = {
+    positionMs: timeline.positionMs,
+    durationMs: timeline.durationMs,
+    isPlaying,
+    isDragging,
+    dragPosition,
+    width,
+  };
+
+  const anim = useRef({ raf: 0, amp: isPlaying ? WAVE_AMPLITUDE : 0, phase: 0, last: 0 });
+
+  const draw = useCallback((now: number) => {
+    const L = liveRef.current;
+    const a = anim.current;
+    const dt = a.last ? Math.min(0.1, (now - a.last) / 1000) : 0;
+    a.last = now;
+
+    // Amplitude eases toward its target; phase advances only while playing.
+    const targetAmp = L.isPlaying ? WAVE_AMPLITUDE : 0;
+    a.amp = prefersReducedMotion ? targetAmp : a.amp + (targetAmp - a.amp) * Math.min(1, dt * 7);
+    if (L.isPlaying && !prefersReducedMotion) {
+      a.phase -= dt * WAVE_SPEED_HZ * Math.PI * 2;
+    }
+
+    const w = L.width;
+    if (w > 0) {
+      let p: number;
+      if (L.isDragging) p = L.dragPosition;
+      else if (L.durationMs > 0) {
+        const elapsed = L.isPlaying ? now - receivedAtRef.current : 0;
+        p = (L.positionMs + elapsed) / L.durationMs;
+      } else p = 0;
+      p = Math.max(0, Math.min(1, p));
+
+      const mid = BAR_HEIGHT / 2;
+      const start = STROKE / 2;
+      const endX = w - STROKE / 2;
+      const thumbX = start + p * (endX - start);
+
+      // Played wave: tapers to the centre line at both ends so it meets the
+      // start cap and the thumb cleanly.
+      const waveEnd = thumbX - THUMB_GAP;
+      let d = "";
+      if (waveEnd > start + 1) {
+        const k = (Math.PI * 2) / WAVE_LENGTH;
+        for (let x = start; x <= waveEnd; x += 1.5) {
+          const taper = Math.min(1, (x - start) / 8, (waveEnd - x) / 10);
+          const y = mid + a.amp * taper * Math.sin(x * k + a.phase);
+          d += (d ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(2);
+        }
+        d += "L" + waveEnd.toFixed(1) + " " + mid;
+      }
+      playedRef.current?.setAttribute("d", d);
+
+      // Remaining track: plain line from just after the thumb to the end.
+      const restStart = thumbX + THUMB_GAP;
+      if (restRef.current) {
+        const visible = restStart < endX;
+        restRef.current.setAttribute("x1", String(visible ? restStart : endX));
+        restRef.current.setAttribute("x2", String(endX));
+        restRef.current.style.opacity = visible ? "1" : "0";
+      }
+      thumbRef.current?.setAttribute("transform", "translate(" + thumbX.toFixed(1) + " " + mid + ")");
+    }
+
+    // Keep animating while playing or still easing flat; otherwise rest.
+    const settled = !L.isPlaying && Math.abs(a.amp - targetAmp) < 0.02;
+    a.raf = settled ? 0 : requestAnimationFrame(draw);
+  }, []);
+
+  // (Re)start the loop whenever anything visual changes.
+  useEffect(() => {
+    if (anim.current.raf) return;
+    anim.current.last = 0;
+    anim.current.raf = requestAnimationFrame(draw);
+  }, [draw, isPlaying, isDragging, dragPosition, width, timeline.positionMs, timeline.durationMs]);
+
+  useEffect(() => {
+    const a = anim.current;
+    return () => {
+      cancelAnimationFrame(a.raf);
+      a.raf = 0;
+    };
+  }, []);
 
   const handlePointerDown = useCallback(
     (e: React.PointerEvent) => {
       if (!timeline.canSeek || !barRef.current) return;
       e.preventDefault();
-      (e.target as HTMLElement).setPointerCapture(e.pointerId);
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       const rect = barRef.current.getBoundingClientRect();
       const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
       setDragPosition(pos);
@@ -164,10 +283,11 @@ function SeekBar({ timeline, accentColor, onSeek }: SeekBarProps) {
   );
 
   return (
-    <div className="flex flex-col gap-1 w-full px-1">
+    <div className="flex flex-col gap-0.5 w-full px-1">
       <div
         ref={barRef}
-        className="relative h-1.5 bg-white/15 rounded-full cursor-pointer group"
+        className={`relative w-full group ${timeline.canSeek ? "cursor-pointer" : ""}`}
+        style={{ height: BAR_HEIGHT }}
         role="slider"
         aria-label="Seek"
         aria-valuemin={0}
@@ -179,28 +299,44 @@ function SeekBar({ timeline, accentColor, onSeek }: SeekBarProps) {
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onKeyDown={handleKeyDown}
-        style={gpuLayerHints.transform}
       >
-        <div
-          className="absolute left-0 top-0 h-full rounded-full transition-[width] duration-100"
-          style={{
-            width: `${progress * 100}%`,
-            backgroundColor: accentColor || "#3B82F6",
-          }}
-        />
-        {/* Drag handle — visible on hover/drag */}
-        {timeline.canSeek && (
-          <div
-            className="absolute top-1/2 -translate-y-1/2 w-3 h-3 rounded-full opacity-0 group-hover:opacity-100 transition-opacity"
-            style={{
-              left: `calc(${progress * 100}% - 6px)`,
-              backgroundColor: accentColor || "#3B82F6",
-              opacity: isDragging ? 1 : undefined,
-            }}
+        <svg width="100%" height={BAR_HEIGHT} className="absolute inset-0 overflow-visible pointer-events-none" aria-hidden="true">
+          <defs>
+            <linearGradient id={`${gradientId}-played`} x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor={accent} stopOpacity={0.55} />
+              <stop offset="100%" stopColor={accent} stopOpacity={1} />
+            </linearGradient>
+          </defs>
+          {/* Remaining (unplayed) track */}
+          <line
+            ref={restRef}
+            x1={0} y1={BAR_HEIGHT / 2} x2={0} y2={BAR_HEIGHT / 2}
+            stroke="rgba(255,255,255,0.18)"
+            strokeWidth={STROKE}
+            strokeLinecap="round"
           />
-        )}
+          {/* Played wave */}
+          <path
+            ref={playedRef}
+            fill="none"
+            stroke={`url(#${gradientId}-played)`}
+            strokeWidth={STROKE}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            style={{ filter: `drop-shadow(0 0 3px ${accent}66)` }}
+          />
+          {/* Thumb: a rounded vertical pill */}
+          <g ref={thumbRef}>
+            <rect
+              x={-2.5} y={-7.5} width={5} height={15} rx={2.5}
+              fill={accent}
+              className={`transition-transform duration-150 ${isDragging ? "scale-125" : "group-hover:scale-110"}`}
+              style={{ transformBox: "fill-box", transformOrigin: "center", filter: `drop-shadow(0 0 4px ${accent}88)` }}
+            />
+          </g>
+        </svg>
       </div>
-      <div className="flex justify-between text-[10px] text-white/50">
+      <div className="flex justify-between text-[10px] text-white/50 tabular-nums">
         <span>{formatTime(displayPosition)}</span>
         <span>{formatTime(timeline.durationMs)}</span>
       </div>
@@ -324,10 +460,53 @@ export function MediaExpanded({
     <div className="flex flex-col gap-3 py-1">
       {/* Now Playing Info */}
       <div className="flex items-center gap-3">
-        {/* Album art placeholder */}
-        <div className="w-12 h-12 rounded-lg bg-gradient-to-br from-blue-500/30 to-purple-500/30 flex items-center justify-center flex-shrink-0">
-          <span className="text-xl">🎵</span>
-        </div>
+        {/* Album art. Shrinks slightly while paused; a blurred copy behind it gives
+            a soft coloured glow. Falls back to a placeholder when the player
+            provides no artwork. */}
+        <motion.div
+          className="relative w-14 h-14 flex-shrink-0"
+          animate={{ scale: media.isPlaying ? 1 : 0.9 }}
+          transition={{ type: "spring", stiffness: 300, damping: 24 }}
+        >
+          <AnimatePresence mode="popLayout" initial={false}>
+            {media.artworkUrl ? (
+              <motion.div
+                key={media.artworkUrl}
+                className="absolute inset-0"
+                initial={{ opacity: 0, scale: 0.92 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.25 }}
+              >
+                <img
+                  src={media.artworkUrl}
+                  alt=""
+                  aria-hidden="true"
+                  className="absolute inset-0 w-full h-full rounded-xl object-cover pointer-events-none"
+                  style={{ filter: "blur(10px) saturate(1.4)", opacity: media.isPlaying ? 0.55 : 0.25, transform: "translateY(3px) scale(0.92)" }}
+                  draggable={false}
+                />
+                <img
+                  src={media.artworkUrl}
+                  alt={media.album ? `Album art: ${media.album}` : "Album art"}
+                  className="absolute inset-0 w-full h-full rounded-xl object-cover ring-1 ring-white/10"
+                  draggable={false}
+                />
+              </motion.div>
+            ) : (
+              <motion.div
+                key="placeholder"
+                className="absolute inset-0 rounded-xl flex items-center justify-center ring-1 ring-white/10"
+                style={{ background: `linear-gradient(135deg, ${accentColor ?? "#3B82F6"}55, #8B5CF633)` }}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+              >
+                <span className="text-xl" aria-hidden="true">🎵</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </motion.div>
 
         {/* Track info - single line each, source one line */}
         <div className="flex flex-col min-w-0 flex-1">
@@ -362,6 +541,7 @@ export function MediaExpanded({
         <SeekBar
           timeline={timeline}
           accentColor={accentColor}
+          isPlaying={media.isPlaying}
           onSeek={onSeek}
         />
       )}
