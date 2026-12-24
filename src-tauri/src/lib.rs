@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+mod github;
 mod platform;
 mod sync;
 mod workflows;
@@ -166,6 +167,12 @@ pub struct AppearanceSettingsData {
     pub accent_color: String,
     #[serde(default = "default_true")]
     pub use_album_accent: bool,
+    /// Pill surface texture: glass | matte | grain | titanium | carbon | aurora | neon
+    #[serde(default = "default_material")]
+    pub material: String,
+    /// Show the animated robot mascot in the collapsed pill
+    #[serde(default = "default_true")]
+    pub mascot: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,10 +254,18 @@ fn default_animation_speed() -> f64 { 1.0 }
 fn default_reduced_motion() -> String { "system".to_string() }
 fn default_custom_minutes() -> u32 { 25 }
 fn default_true() -> bool { true }
+fn default_material() -> String { "glass".to_string() }
 
 impl Default for AppearanceSettingsData {
     fn default() -> Self {
-        Self { mode: default_mode(), opacity: default_opacity(), accent_color: default_accent_color(), use_album_accent: true }
+        Self {
+            mode: default_mode(),
+            opacity: default_opacity(),
+            accent_color: default_accent_color(),
+            use_album_accent: true,
+            material: default_material(),
+            mascot: true,
+        }
     }
 }
 impl Default for MotionSettingsData {
@@ -307,6 +322,8 @@ impl Default for AppSettings {
 
 fn settings_path() -> std::path::PathBuf {
     let app_data = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+    // Folder keeps the original "PILLAR" name after the GEE rename so existing
+    // settings are still found.
     std::path::Path::new(&app_data).join("PILLAR").join("settings.json")
 }
 
@@ -393,7 +410,11 @@ static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
 const PRISM_MODEL: &str = "openai/gpt-oss-20b";
 const PRISM_MAX_TOKENS: u32 = 320;
 const PRISM_TEMPERATURE: f32 = 0.2;
-const MAX_MESSAGE_CHARS: usize = 800;
+const MAX_MESSAGE_CHARS: usize = 1600;
+/// Token budget when GitHub tools are in play (gpt-oss reasons before answering).
+const PRISM_TOOL_MAX_TOKENS: u32 = 900;
+/// Max model round-trips per message when it is calling GitHub read tools.
+const PRISM_MAX_TOOL_ROUNDS: usize = 5;
 const MAX_CONTEXT_BLOCKS: usize = 8;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -429,6 +450,8 @@ pub struct PrismAction {
     pub description: Option<String>,
     #[serde(default)]
     pub args: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,19 +470,6 @@ pub struct PrismChatResponse {
     pub usage: Option<PrismUsage>,
 }
 
-#[derive(Debug, Serialize)]
-struct GroqChatRequest {
-    model: &'static str,
-    messages: Vec<GroqChatMessage>,
-    temperature: f32,
-    max_tokens: u32,
-}
-
-#[derive(Debug, Serialize)]
-struct GroqChatMessage {
-    role: String,
-    content: String,
-}
 
 #[derive(Debug, Deserialize)]
 struct GroqChatResponse {
@@ -476,6 +486,8 @@ struct GroqChoice {
 #[derive(Debug, Deserialize)]
 struct GroqChoiceMessage {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -584,6 +596,71 @@ fn parse_model_output(raw_content: &str, allow_actions: bool) -> (String, Option
     (reply, actions.filter(|items| !items.is_empty()))
 }
 
+fn groq_message(role: &str, content: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({ "role": role, "content": content.into() })
+}
+
+/// Parses Groq's "Please try again in 6.87s" / "in 449.99ms" hint from a 429 body.
+fn groq_retry_after(body: &str) -> Option<Duration> {
+    let rest = &body[body.find("try again in ")? + "try again in ".len()..];
+    let number: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let value: f64 = number.parse().ok()?;
+    let unit = &rest[number.len()..];
+    let secs = if unit.starts_with("ms") { value / 1000.0 } else { value };
+    Some(Duration::from_secs_f64(secs.max(0.0)))
+}
+
+async fn call_groq(api_key: &str, payload: &serde_json::Value) -> Result<GroqChatResponse, String> {
+    match call_groq_once(api_key, payload).await {
+        // Free-tier tokens-per-minute limit: wait it out once if the wait is short.
+        Err((429, body)) => match groq_retry_after(&body).filter(|d| *d <= Duration::from_secs(12)) {
+            Some(wait) => {
+                let wait = wait + Duration::from_millis(250);
+                let _ = tauri::async_runtime::spawn_blocking(move || thread::sleep(wait)).await;
+                call_groq_once(api_key, payload).await.map_err(|(_, e)| e)
+            }
+            None => Err("Groq rate limit reached (free tier: 8k tokens/min). Wait a minute and try again.".to_string()),
+        },
+        other => other.map_err(|(_, e)| e),
+    }
+}
+
+async fn call_groq_once(
+    api_key: &str,
+    payload: &serde_json::Value,
+) -> Result<GroqChatResponse, (u16, String)> {
+    let response = HTTP_CLIENT
+        .post("https://api.groq.com/openai/v1/chat/completions")
+        .bearer_auth(api_key)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| (0, format!("Failed to call Groq API: {e}")))?;
+
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        if status == 429 {
+            return Err((status, body));
+        }
+        return Err((
+            status,
+            format!("Groq API error ({status}): {}", truncate_chars(&body, 260)),
+        ));
+    }
+
+    response
+        .json::<GroqChatResponse>()
+        .await
+        .map_err(|e| (0, format!("Invalid Groq response payload: {e}")))
+}
+
+const PRISM_BASE_PROMPT: &str = "You are Prism AI for the GEE desktop app. Use concise, actionable responses. You receive selective app context blocks.";
+
+const PRISM_GITHUB_PROMPT_WRITE: &str = " You have GitHub tools for the user's signed-in account. Call the read tools to look things up instead of guessing; if the repo is unclear, call github_list_repos first. Repos are written owner/name. Write tools (create issue, comment, close/reopen, merge, create repo, star) do NOT run immediately: they are queued for the user to approve with a button. After calling one, tell the user what you queued and that they need to approve it; never claim it is done. To put GitHub issues on the user's task list use github_issues_to_tasks in ONE call with any repo/milestone/labels filters (do not list issues or milestones first); for custom tasks use add_tasks, linking repo and number when the task is about an issue or PR. Tasks are added immediately, no approval needed.";
+
+const PRISM_GITHUB_PROMPT_READ_ONLY: &str = " You have read-only GitHub tools for the user's signed-in account. Call them to look things up instead of guessing; if the repo is unclear, call github_list_repos first. Repos are written owner/name. GitHub changes are disabled because Actions are off: if asked to change something, tell the user to switch Actions on in the Prism panel and ask again.";
+
 #[tauri::command]
 async fn prism_chat(request: PrismChatRequest) -> Result<PrismChatResponse, String> {
     // Runtime env var only. Never bake the key into the binary via option_env! —
@@ -592,24 +669,42 @@ async fn prism_chat(request: PrismChatRequest) -> Result<PrismChatResponse, Stri
         .ok()
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
-        .ok_or_else(|| "GROQ_API_KEY is not set. Set it before running PILLAR.".to_string())?;
+        .ok_or_else(|| "GROQ_API_KEY is not set. Set it before running GEE.".to_string())?;
 
     let user_message = truncate_chars(request.user_message.trim(), MAX_MESSAGE_CHARS);
     if user_message.is_empty() {
         return Err("userMessage cannot be empty.".to_string());
     }
 
-    let mut messages: Vec<GroqChatMessage> = Vec::new();
+    // Only send GitHub tool schemas when the chat is about GitHub (the current
+    // message or the last couple of turns, so follow-ups like "close the second one" work).
+    let use_github = github::is_github_topic(&user_message)
+        || request
+            .conversation
+            .iter()
+            .rev()
+            .take(4)
+            .any(|item| github::is_github_topic(&item.content));
 
-    let system_prompt = if request.allow_actions {
-        "You are Prism AI for the PILLAR desktop app. Use concise, actionable responses. You receive selective app context blocks. Return strict JSON with keys: reply (string), actions (array, optional). Allowed action types: start_timer, pause_timer, resume_timer, stop_timer, set_volume, toggle_mute, set_brightness, media_play_pause, media_next, media_previous. Every action may include: id, label, description, args (object). Never include unsupported action types."
+    let mut system_prompt = String::from(PRISM_BASE_PROMPT);
+    if use_github {
+        // With tools attached, a "return JSON" instruction makes gpt-oss invent a
+        // `reply`/`JSON` tool call, so GitHub turns answer in plain text instead.
+        system_prompt.push_str(" Answer in plain text (no JSON, no markdown tables). Only call the tools listed.");
+    } else if request.allow_actions {
+        system_prompt.push_str(" Return strict JSON with keys: reply (string), actions (array, optional). Allowed action types: start_timer, pause_timer, resume_timer, stop_timer, set_volume, toggle_mute, set_brightness, media_play_pause, media_next, media_previous. Every action may include: id, label, description, args (object). Never include unsupported action types.");
     } else {
-        "You are Prism AI for the PILLAR desktop app. Use concise, actionable responses. You receive selective app context blocks. Return strict JSON with key: reply (string). Do not include actions."
-    };
-    messages.push(GroqChatMessage {
-        role: "system".to_string(),
-        content: system_prompt.to_string(),
-    });
+        system_prompt.push_str(" Return strict JSON with key: reply (string). Do not include actions.");
+    }
+    if use_github {
+        system_prompt.push_str(if request.allow_actions {
+            PRISM_GITHUB_PROMPT_WRITE
+        } else {
+            PRISM_GITHUB_PROMPT_READ_ONLY
+        });
+    }
+
+    let mut messages: Vec<serde_json::Value> = vec![groq_message("system", system_prompt)];
 
     let context_summary = request
         .context_blocks
@@ -623,76 +718,254 @@ async fn prism_chat(request: PrismChatRequest) -> Result<PrismChatResponse, Stri
         .collect::<Vec<_>>()
         .join("\n");
 
-    if !context_summary.trim().is_empty() {
-        messages.push(GroqChatMessage {
-            role: "user".to_string(),
-            content: format!("PILLAR_CONTEXT\n{}", context_summary),
-        });
+    // GitHub turns resend the whole prompt every tool round against an 8k
+    // tokens/minute budget, so skip device context and keep only recent history.
+    if !context_summary.trim().is_empty() && !use_github {
+        messages.push(groq_message("user", format!("PILLAR_CONTEXT\n{}", context_summary)));
     }
 
-    for item in request.conversation.into_iter().take(12) {
+    let history_len = if use_github { 4 } else { 12 };
+    let skip = request.conversation.len().saturating_sub(history_len);
+    for item in request.conversation.into_iter().skip(skip) {
         let content = truncate_chars(item.content.trim(), MAX_MESSAGE_CHARS);
         if content.is_empty() {
             continue;
         }
-        messages.push(GroqChatMessage {
-            role: normalize_role(&item.role).to_string(),
-            content,
-        });
+        messages.push(groq_message(normalize_role(&item.role), content));
     }
 
-    messages.push(GroqChatMessage {
-        role: "user".to_string(),
-        content: user_message,
-    });
+    messages.push(groq_message("user", user_message));
 
-    let payload = GroqChatRequest {
-        model: PRISM_MODEL,
-        messages,
-        temperature: PRISM_TEMPERATURE,
-        max_tokens: PRISM_MAX_TOKENS,
+    // Write tools are always offered so the model can explain the Actions toggle;
+    // when Actions are off the call is refused below and never queued.
+    let tools = if use_github {
+        let mut defs = github::tool_definitions(true);
+        defs.extend(github::task_tool_definitions());
+        defs
+    } else {
+        Vec::new()
     };
+    let max_tokens = if use_github { PRISM_TOOL_MAX_TOKENS } else { PRISM_MAX_TOKENS };
 
-    let response = HTTP_CLIENT
-        .post("https://api.groq.com/openai/v1/chat/completions")
-        .bearer_auth(api_key)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to call Groq API: {e}"))?;
-
-    if !response.status().is_success() {
-        let status = response.status().as_u16();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "Groq API error ({status}): {}",
-            truncate_chars(&body, 260)
-        ));
-    }
-
-    let response_payload = response
-        .json::<GroqChatResponse>()
-        .await
-        .map_err(|e| format!("Invalid Groq response payload: {e}"))?;
-
-    let raw_reply = response_payload
-        .choices
-        .first()
-        .and_then(|choice| choice.message.content.clone())
+    let mut github_actions: Vec<PrismAction> = Vec::new();
+    let mut task_actions: Vec<PrismAction> = Vec::new();
+    let mut usage_total: Option<PrismUsage> = None;
+    let mut raw_reply = String::new();
+    let request_stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
         .unwrap_or_default();
 
-    let (reply, actions) = parse_model_output(&raw_reply, request.allow_actions);
-    if reply.trim().is_empty() {
-        return Err("Model returned an empty reply.".to_string());
+    for round in 0..PRISM_MAX_TOOL_ROUNDS {
+        let mut payload = serde_json::json!({
+            "model": PRISM_MODEL,
+            "messages": messages,
+            "temperature": PRISM_TEMPERATURE,
+            "max_tokens": max_tokens,
+        });
+        // On the last round, withhold tools so the model has to answer.
+        if !tools.is_empty() && round + 1 < PRISM_MAX_TOOL_ROUNDS {
+            payload["tools"] = serde_json::Value::Array(tools.clone());
+            payload["tool_choice"] = serde_json::json!("auto");
+        }
+        if use_github {
+            // gpt-oss spends most of its tokens reasoning; low is plenty for tool routing.
+            payload["reasoning_effort"] = serde_json::json!("low");
+        }
+
+        let attempt = match call_groq(&api_key, &payload).await {
+            // The model emitted a malformed or made-up tool call. Retry this round
+            // once without tools so it has to answer in text.
+            Err(e) if e.contains("tool_use_failed") && payload.get("tools").is_some() => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("tools");
+                    obj.remove("tool_choice");
+                }
+                call_groq(&api_key, &payload).await
+            }
+            other => other,
+        };
+        let response_payload = match attempt {
+            Ok(value) => value,
+            // Work already done (tasks gathered, changes queued) still goes through;
+            // only the model's closing sentence is lost.
+            Err(_) if !task_actions.is_empty() || !github_actions.is_empty() => break,
+            Err(e) => return Err(e),
+        };
+
+        if let Some(value) = response_payload.usage {
+            let total = usage_total.get_or_insert(PrismUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+            });
+            total.prompt_tokens += value.prompt_tokens;
+            total.completion_tokens += value.completion_tokens;
+            total.total_tokens += value.total_tokens;
+        }
+
+        let Some(choice) = response_payload.choices.into_iter().next() else {
+            break;
+        };
+        let tool_calls = choice.message.tool_calls.unwrap_or_default();
+
+        if tool_calls.is_empty() {
+            raw_reply = choice.message.content.unwrap_or_default();
+            break;
+        }
+
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": choice.message.content.unwrap_or_default(),
+            "tool_calls": tool_calls,
+        }));
+
+        for (index, call) in tool_calls.iter().enumerate() {
+            let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let function = call.get("function").cloned().unwrap_or_default();
+            let name = function.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let mut args: serde_json::Value = function
+                .get("arguments")
+                .and_then(|v| v.as_str())
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            if name.starts_with("github_") || name == "add_tasks" {
+                github::normalize_repo_args(&mut args).await;
+            }
+
+            let result = if github::is_task_tool(&name) {
+                if !request.allow_actions {
+                    "Not allowed: the 'Actions' toggle in the Prism panel is off, so tasks can't be added. Tell the user to switch Prism's Actions toggle on and ask again.".to_string()
+                } else {
+                    match github::plan_tasks(&name, &args).await {
+                        Ok((tasks, summary)) => {
+                            let room = github::MAX_TASKS_PER_REPLY.saturating_sub(task_actions.len());
+                            let added = tasks.len().min(room);
+                            for (task_index, task) in tasks.into_iter().take(room).enumerate() {
+                                task_actions.push(PrismAction {
+                                    id: Some(format!("task-{request_stamp}-{round}-{index}-{task_index}")),
+                                    action_type: "add_task".to_string(),
+                                    label: Some(task.title.clone()),
+                                    description: None,
+                                    args: Some(task.to_args()),
+                                    confidence: Some(1.0),
+                                });
+                            }
+                            if added == 0 {
+                                summary
+                            } else {
+                                format!("Added to the user's Pillar task list (tasks already in the list are skipped automatically): {summary}")
+                            }
+                        }
+                        Err(e) => format!("Error: {e}"),
+                    }
+                }
+            } else if !name.starts_with("github_") {
+                format!("Error: unknown tool {name}.")
+            } else if github::is_write_tool(&name) {
+                if !request.allow_actions {
+                    "Not allowed: the 'Actions' toggle in the Prism panel is off, so GitHub changes are disabled. Tell the user to switch Prism's Actions toggle on and ask again (this is not GitHub Actions).".to_string()
+                } else if github_actions.len() >= 5 {
+                    "Not queued: too many pending GitHub changes in one reply.".to_string()
+                } else {
+                    match github::plan_write(&name, &args) {
+                        Ok(planned) => {
+                            let summary = planned.description.clone();
+                            github_actions.push(PrismAction {
+                                id: Some(format!("gh-{request_stamp}-{round}-{index}")),
+                                action_type: name.clone(),
+                                label: Some(planned.label),
+                                description: Some(planned.description),
+                                args: Some(planned.args),
+                                confidence: Some(1.0),
+                            });
+                            format!("Queued for the user's approval (NOT executed yet): {summary}")
+                        }
+                        Err(e) => format!("Error: {e}"),
+                    }
+                }
+            } else {
+                match github::run_read_tool(&name, &args).await {
+                    Ok(output) => output,
+                    Err(e) => format!("Error: {e}"),
+                }
+            };
+
+            messages.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": result,
+            }));
+        }
     }
 
-    let usage = response_payload.usage.map(|value| PrismUsage {
-        prompt_tokens: value.prompt_tokens,
-        completion_tokens: value.completion_tokens,
-        total_tokens: value.total_tokens,
-    });
+    let (mut reply, actions) = parse_model_output(&raw_reply, request.allow_actions);
+    if reply.trim().is_empty() {
+        if github_actions.is_empty() && task_actions.is_empty() {
+            return Err("Model returned an empty reply.".to_string());
+        }
+        reply = if github_actions.is_empty() {
+            format!("Added {} task(s) to your list.", task_actions.len())
+        } else {
+            "I've queued the GitHub changes below. Approve them to run.".to_string()
+        };
+    }
 
-    Ok(PrismChatResponse { reply, actions, usage })
+    let mut all_actions = actions.unwrap_or_default();
+    all_actions.extend(task_actions);
+    all_actions.extend(github_actions);
+    let actions = (!all_actions.is_empty()).then_some(all_actions);
+
+    Ok(PrismChatResponse { reply, actions, usage: usage_total })
+}
+
+/// Opens a GitHub link (e.g. from a task chip) in the default browser.
+/// Restricted to https://github.com/ URLs so the webview can't launch arbitrary targets.
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let url = url.trim();
+    let allowed = url.starts_with("https://github.com/")
+        && url.len() <= 300
+        && url
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | '<' | '>' | '^' | '|' | '`'));
+    if !allowed {
+        return Err("Only https://github.com/ links can be opened.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                &HSTRING::from("open"),
+                &HSTRING::from(url),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize <= 32 {
+            return Err(format!(
+                "Could not open link (ShellExecute returned {})",
+                result.0 as isize
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Opening links is only supported on Windows.".to_string())
+    }
+}
+
+/// Runs a GitHub change the user explicitly approved in the Prism panel.
+#[tauri::command]
+async fn github_execute_action(action: PrismAction) -> Result<String, String> {
+    if !github::is_write_tool(&action.action_type) {
+        return Err(format!("Not a GitHub action: {}", action.action_type));
+    }
+    let args = action.args.unwrap_or_else(|| serde_json::json!({}));
+    github::execute_write(&action.action_type, &args).await
 }
 
 // =============================================================================
@@ -1041,7 +1314,9 @@ fn get_system_stats() -> SystemStats {
 /// Prevents visual glitches from separate resize + position calls
 #[cfg(desktop)]
 #[tauri::command]
-fn resize_and_center(window: tauri::Window, width: f64, height: f64) -> Result<(), String> {
+/// `offset_x` (logical px) shifts the window's centre off the screen centre; the
+/// robot-only mode uses it to park a small window right where Gee sits.
+fn resize_and_center(window: tauri::Window, width: f64, height: f64, offset_x: Option<f64>) -> Result<(), String> {
     if width <= 0.0 || height <= 0.0 {
         return Err("Invalid dimensions".to_string());
     }
@@ -1055,7 +1330,7 @@ fn resize_and_center(window: tauri::Window, width: f64, height: f64) -> Result<(
     if let Ok(Some(monitor)) = window.primary_monitor() {
         let monitor_size = monitor.size();
         let scale_factor = monitor.scale_factor();
-        let x = (monitor_size.width as f64 / scale_factor) / 2.0 - width / 2.0;
+        let x = (monitor_size.width as f64 / scale_factor) / 2.0 - width / 2.0 + offset_x.unwrap_or(0.0);
         
         window
             .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y: 0.0 }))
@@ -1067,7 +1342,7 @@ fn resize_and_center(window: tauri::Window, width: f64, height: f64) -> Result<(
 
 #[cfg(not(desktop))]
 #[tauri::command]
-fn resize_and_center(_window: tauri::Window, _width: f64, _height: f64) -> Result<(), String> {
+fn resize_and_center(_window: tauri::Window, _width: f64, _height: f64, _offset_x: Option<f64>) -> Result<(), String> {
     Err("Resize/center not supported on mobile".to_string())
 }
 
@@ -1268,11 +1543,12 @@ fn pause_other_sessions() -> Result<(), String> {
 // Album Art Accent Color Extraction
 // =============================================================================
 
+/// Read the raw (encoded JPEG/PNG/…) album-art bytes for a media session.
+/// Returns Ok(None) when the session simply has no thumbnail.
 #[cfg(target_os = "windows")]
-#[tauri::command(async)]
-fn extract_accent_color() -> Result<AccentColorResult, String> {
-    let session = get_current_session()?;
-
+fn read_thumbnail_bytes(
+    session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+) -> Result<Option<Vec<u8>>, String> {
     // Get media properties (async)
     let props_op = session.TryGetMediaPropertiesAsync()
         .map_err(|e| format!("Failed to get media properties: {}", e))?;
@@ -1293,8 +1569,11 @@ fn extract_accent_color() -> Result<AccentColorResult, String> {
     let props = props_op.GetResults()
         .map_err(|e| format!("Failed to get properties result: {}", e))?;
 
-    let thumbnail_ref = props.Thumbnail()
-        .map_err(|e| format!("No thumbnail available: {}", e))?;
+    // Many players (and the moment right after a track change) expose no thumbnail.
+    let thumbnail_ref = match props.Thumbnail() {
+        Ok(t) => t,
+        Err(_) => return Ok(None),
+    };
 
     // Open the thumbnail stream
     let stream_op = thumbnail_ref.OpenReadAsync()
@@ -1317,7 +1596,10 @@ fn extract_accent_color() -> Result<AccentColorResult, String> {
 
     let size = stream.Size().map_err(|e| format!("Failed to get stream size: {}", e))? as u32;
     if size == 0 {
-        return Err("Thumbnail is empty".to_string());
+        return Ok(None);
+    }
+    if size > MAX_ARTWORK_BYTES {
+        return Err(format!("Thumbnail too large ({} bytes)", size));
     }
 
     // Read all bytes
@@ -1347,6 +1629,63 @@ fn extract_accent_color() -> Result<AccentColorResult, String> {
     let mut buf = vec![0u8; bytes_loaded as usize];
     reader.ReadBytes(&mut buf)
         .map_err(|e| format!("Failed to read bytes: {}", e))?;
+
+    Ok(Some(buf))
+}
+
+/// Album art larger than this is refused (real covers are ~20–500 KB).
+#[cfg(target_os = "windows")]
+const MAX_ARTWORK_BYTES: u32 = 8 * 1024 * 1024;
+
+/// Sniff the image type from its magic bytes (thumbnail streams don't reliably report it).
+#[cfg(target_os = "windows")]
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else {
+        // Best guess: most players hand out JPEG.
+        "image/jpeg"
+    }
+}
+
+/// Current track's album art as a `data:` URL (allowed by the CSP's img-src),
+/// or None when the player provides no artwork.
+#[cfg(target_os = "windows")]
+#[tauri::command(async)]
+fn get_media_artwork() -> Result<Option<String>, String> {
+    use base64::Engine as _;
+    let session = match get_current_session() {
+        Ok(s) => s,
+        Err(_) => return Ok(None), // nothing playing
+    };
+    let Some(bytes) = read_thumbnail_bytes(&session)? else {
+        return Ok(None);
+    };
+    let mime = sniff_image_mime(&bytes);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(Some(format!("data:{};base64,{}", mime, encoded)))
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command(async)]
+fn get_media_artwork() -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command(async)]
+fn extract_accent_color() -> Result<AccentColorResult, String> {
+    let session = get_current_session()?;
+    let buf = read_thumbnail_bytes(&session)?
+        .ok_or_else(|| "No thumbnail available".to_string())?;
 
     // Average color from raw bytes — sample every 4-byte BGRA group
     // Skip first 100 bytes (potential image header) and sample every 16th pixel for speed
@@ -2739,6 +3078,136 @@ fn get_battery_info() -> Result<BatteryInfo, String> {
     })
 }
 
+// =============================================================================
+// Connectivity (charger cable, Wi-Fi, Bluetooth) — polled by the pill to animate
+// connect / disconnect moments.
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectivityStatus {
+    /// Charger cable connected. None when there's no battery (desktops are always on AC).
+    pub ac_online: Option<bool>,
+    pub wifi_connected: bool,
+    pub wifi_ssid: Option<String>,
+    /// Bluetooth radio on/off. None when the machine has no Bluetooth radio.
+    pub bluetooth_on: Option<bool>,
+    /// Friendly names of currently connected Bluetooth devices (Classic + LE, deduped, sorted).
+    pub bluetooth_devices: Vec<String>,
+}
+
+#[cfg(target_os = "windows")]
+fn read_ac_online() -> Option<bool> {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    unsafe {
+        let mut sps = SYSTEM_POWER_STATUS::default();
+        GetSystemPowerStatus(&mut sps).ok()?;
+        if (sps.BatteryFlag & 128) != 0 {
+            return None; // no system battery
+        }
+        // ACLineStatus: 0 = offline, 1 = online, 255 = unknown
+        match sps.ACLineStatus {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_wifi() -> (bool, Option<String>) {
+    use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
+
+    let Ok(profiles) = NetworkInformation::GetConnectionProfiles() else {
+        return (false, None);
+    };
+    for profile in profiles {
+        if !profile.IsWlanConnectionProfile().unwrap_or(false) {
+            continue;
+        }
+        let level = profile
+            .GetNetworkConnectivityLevel()
+            .unwrap_or(NetworkConnectivityLevel::None);
+        if level == NetworkConnectivityLevel::None {
+            continue;
+        }
+        let ssid = profile
+            .WlanConnectionProfileDetails()
+            .and_then(|d| d.GetConnectedSsid())
+            .map(|s| s.to_string())
+            .ok()
+            .filter(|s| !s.is_empty());
+        return (true, ssid);
+    }
+    (false, None)
+}
+
+#[cfg(target_os = "windows")]
+fn read_bluetooth() -> (Option<bool>, Vec<String>) {
+    use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
+    use windows::Devices::Enumeration::DeviceInformation;
+    use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+
+    let radio_on = Radio::GetRadiosAsync()
+        .and_then(|op| op.get())
+        .ok()
+        .and_then(|radios| {
+            radios
+                .into_iter()
+                .find(|r| r.Kind().map(|k| k == RadioKind::Bluetooth).unwrap_or(false))
+                .map(|r| r.State().map(|s| s == RadioState::On).unwrap_or(false))
+        });
+
+    let mut names: Vec<String> = Vec::new();
+    if radio_on == Some(true) {
+        let selectors = [
+            BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+            BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+        ];
+        for selector in selectors.into_iter().flatten() {
+            let Ok(devices) = DeviceInformation::FindAllAsyncAqsFilter(&selector).and_then(|op| op.get()) else {
+                continue;
+            };
+            for device in devices {
+                if let Ok(name) = device.Name() {
+                    let name = name.to_string();
+                    if !name.trim().is_empty() && !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        names.sort();
+    }
+    (radio_on, names)
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command(async)]
+fn get_connectivity_status() -> ConnectivityStatus {
+    ensure_com_initialized();
+    let (wifi_connected, wifi_ssid) = read_wifi();
+    let (bluetooth_on, bluetooth_devices) = read_bluetooth();
+    ConnectivityStatus {
+        ac_online: read_ac_online(),
+        wifi_connected,
+        wifi_ssid,
+        bluetooth_on,
+        bluetooth_devices,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+fn get_connectivity_status() -> ConnectivityStatus {
+    ConnectivityStatus {
+        ac_online: None,
+        wifi_connected: false,
+        wifi_ssid: None,
+        bluetooth_on: None,
+        bluetooth_devices: Vec::new(),
+    }
+}
+
 #[tauri::command]
 fn get_platform_capabilities() -> platform::PlatformCapabilities {
     platform::current_capabilities()
@@ -2765,20 +3234,151 @@ fn parse_workflow_action_id(id: &str) -> Option<workflows::WorkflowActionId> {
     }
 }
 
-fn register_global_shortcuts(app: &tauri::AppHandle) {
-    let mappings = [
-        ("Alt+Shift+P", workflows::WorkflowActionId::OpenProductivityTab),
-        ("Alt+Shift+A", workflows::WorkflowActionId::OpenPrismTab),
-        ("Alt+Shift+Space", workflows::WorkflowActionId::ToggleExpand),
-    ];
+// =============================================================================
+// Pill visibility (hide while working, bring back via hotkey / tray / menu)
+// =============================================================================
 
-    for (shortcut, action) in mappings {
-        let _ = (&app, &action);
-        eprintln!(
-            "[PILLAR] Global shortcut mapping reserved: {} -> {:?} (no-op baseline)",
-            shortcut, action
-        );
+/// True while the user has hidden the pill. The window is hidden at the OS level
+/// (not just visually), so it can't overlap or intercept clicks on other apps.
+#[cfg(desktop)]
+static PILL_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Tray "Hide GEE / Show GEE" item, kept so its label tracks the current state.
+#[cfg(desktop)]
+struct TrayVisibilityItem(MenuItem<tauri::Wry>);
+
+#[cfg(desktop)]
+const HIDE_SHORTCUT_LABEL: &str = "Alt+Shift+H";
+
+/// Show the window WITHOUT activating it, so bringing the pill back never steals
+/// keyboard focus from the editor/browser the user is typing in.
+#[cfg(target_os = "windows")]
+fn show_window_no_activate(window: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+    match window.hwnd() {
+        // Tauri's HWND comes from a different `windows` crate version; both wrap
+        // the same raw pointer, so re-wrap it for our version.
+        Ok(hwnd) => unsafe {
+            let _ = ShowWindow(HWND(hwnd.0 as _), SW_SHOWNOACTIVATE);
+        },
+        Err(_) => {
+            let _ = window.show();
+        }
     }
+}
+
+#[cfg(all(desktop, not(target_os = "windows")))]
+fn show_window_no_activate(window: &tauri::WebviewWindow) {
+    let _ = window.show();
+}
+
+#[cfg(desktop)]
+fn set_pill_visible(app: &tauri::AppHandle, visible: bool) {
+    use tauri::Emitter;
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if visible {
+        show_window_no_activate(&window);
+    } else {
+        let _ = window.hide();
+    }
+    PILL_HIDDEN.store(!visible, Ordering::Relaxed);
+    if let Some(item) = app.try_state::<TrayVisibilityItem>() {
+        let label = if visible {
+            format!("Hide GEE ({})", HIDE_SHORTCUT_LABEL)
+        } else {
+            format!("Show GEE ({})", HIDE_SHORTCUT_LABEL)
+        };
+        let _ = item.0.set_text(label);
+    }
+    let _ = app.emit("pill-visibility", visible);
+}
+
+#[cfg(desktop)]
+fn toggle_pill_visibility(app: &tauri::AppHandle) {
+    set_pill_visible(app, PILL_HIDDEN.load(Ordering::Relaxed));
+}
+
+/// Tray / hotkey actions that open the panel must also un-hide the pill, otherwise
+/// they'd expand an invisible window.
+#[cfg(desktop)]
+fn emit_action_and_show(
+    app: &tauri::AppHandle,
+    id: workflows::WorkflowActionId,
+    source: &str,
+    args: Option<serde_json::Value>,
+) {
+    if PILL_HIDDEN.load(Ordering::Relaxed) {
+        set_pill_visible(app, true);
+    }
+    workflows::emit_action(app, id, source, args);
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn set_pill_hidden(app: tauri::AppHandle, hidden: bool) {
+    set_pill_visible(&app, !hidden);
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+fn set_pill_hidden(_hidden: bool) {}
+
+/// Give the pill keyboard focus. Called when the panel is opened (click, tray,
+/// hotkey) so typing works and so clicking back into another app blurs the
+/// window — which is what auto-collapses the panel.
+#[cfg(desktop)]
+#[tauri::command]
+fn focus_pill_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.set_focus().map_err(|e| e.to_string())
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+fn focus_pill_window() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(desktop)]
+fn register_global_shortcuts(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+    let mods = Modifiers::ALT | Modifiers::SHIFT;
+    let hide = Shortcut::new(Some(mods), Code::KeyH);
+    let toggle = Shortcut::new(Some(mods), Code::Space);
+    let productivity = Shortcut::new(Some(mods), Code::KeyP);
+    let prism = Shortcut::new(Some(mods), Code::KeyA);
+
+    app.plugin(
+        tauri_plugin_global_shortcut::Builder::new()
+            .with_handler(move |app, shortcut, event| {
+                if event.state() != ShortcutState::Pressed {
+                    return;
+                }
+                if shortcut == &hide {
+                    toggle_pill_visibility(app);
+                } else if shortcut == &toggle {
+                    emit_action_and_show(app, workflows::WorkflowActionId::ToggleExpand, "shortcut", None);
+                } else if shortcut == &productivity {
+                    emit_action_and_show(app, workflows::WorkflowActionId::OpenProductivityTab, "shortcut", None);
+                } else if shortcut == &prism {
+                    emit_action_and_show(app, workflows::WorkflowActionId::OpenPrismTab, "shortcut", None);
+                }
+            })
+            .build(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Register individually: one hotkey being taken by another app must not
+    // prevent the others (especially hide/show) from working.
+    for shortcut in [hide, toggle, productivity, prism] {
+        if let Err(e) = app.global_shortcut().register(shortcut) {
+            eprintln!("[PILLAR] Could not register global shortcut {:?}: {}", shortcut, e);
+        }
+    }
+    Ok(())
 }
 
 fn validate_snapshot_internal(snapshot: &sync::ProductivitySnapshotEnvelope) -> sync::SyncValidationResult {
@@ -2862,10 +3462,15 @@ pub fn run() {
 
     #[cfg(target_os = "windows")]
     {
-        builder = builder.plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ));
+        // The app was renamed PILLAR -> GEE. The autostart entry is keyed by app name,
+        // so pin it to the original name: users who already enabled launch-at-login
+        // keep working, and toggling it off still removes the existing entry.
+        builder = builder.plugin(
+            // (macOS launcher defaults to LaunchAgent, as before.)
+            tauri_plugin_autostart::Builder::new()
+                .app_name("PILLAR")
+                .build(),
+        );
     }
 
     builder
@@ -2880,6 +3485,7 @@ pub fn run() {
             get_scale_factor,
             // Media session
             get_media_session,
+            get_media_artwork,
             media_play_pause,
             media_next,
             media_previous,
@@ -2908,6 +3514,8 @@ pub fn run() {
             set_autostart_enabled,
             // Battery
             get_battery_info,
+            // Charger / Wi-Fi / Bluetooth connect events
+            get_connectivity_status,
             // Platform capabilities
             get_platform_capabilities,
             // Settings persistence
@@ -2919,6 +3527,9 @@ pub fn run() {
             import_productivity_backup,
             // Workflow dispatch
             dispatch_workflow_action,
+            // Hide / show + focus (keep the pill out of the way while working)
+            set_pill_hidden,
+            focus_pill_window,
             // Album art accent color
             extract_accent_color,
             // Media timeline & controls
@@ -2929,13 +3540,24 @@ pub fn run() {
             media_toggle_shuffle,
             pause_other_sessions,
             // Prism AI
-            prism_chat
+            prism_chat,
+            github_execute_action,
+            open_external_url
         ])
         .setup(|app| {
             // Desktop-only UX (tray icon / window positioning). Mobile builds should skip this.
             #[cfg(desktop)]
             {
                 // System tray routes through deterministic workflow IDs.
+                let visibility_i = MenuItem::with_id(
+                    app,
+                    "toggle_visibility",
+                    format!("Hide GEE ({})", HIDE_SHORTCUT_LABEL),
+                    true,
+                    None::<&str>,
+                )
+                .map_err(|e| e.to_string())?;
+                app.manage(TrayVisibilityItem(visibility_i.clone()));
                 let expand_i = MenuItem::with_id(app, "workflow_toggle_expand", "Toggle Expand", true, None::<&str>)
                     .map_err(|e| e.to_string())?;
                 let open_prod_i = MenuItem::with_id(app, "workflow_open_productivity", "Open Productivity", true, None::<&str>)
@@ -2944,11 +3566,11 @@ pub fn run() {
                     .map_err(|e| e.to_string())?;
                 let quick_task_i = MenuItem::with_id(app, "workflow_quick_task", "Quick Add Task", true, None::<&str>)
                     .map_err(|e| e.to_string())?;
-                let quit_i = MenuItem::with_id(app, "quit", "Quit PILLAR", true, None::<&str>)
+                let quit_i = MenuItem::with_id(app, "quit", "Quit GEE", true, None::<&str>)
                     .map_err(|e| e.to_string())?;
                 let menu = Menu::with_items(
                     app,
-                    &[&expand_i, &open_prod_i, &open_prism_i, &quick_task_i, &quit_i],
+                    &[&visibility_i, &expand_i, &open_prod_i, &open_prism_i, &quick_task_i, &quit_i],
                 )
                 .map_err(|e| e.to_string())?;
                 let mut tray_builder = TrayIconBuilder::new()
@@ -2956,8 +3578,11 @@ pub fn run() {
                     .show_menu_on_left_click(true)
                     .on_menu_event(move |app, event| {
                         match event.id.as_ref() {
+                            "toggle_visibility" => {
+                                toggle_pill_visibility(app);
+                            }
                             "workflow_toggle_expand" => {
-                                workflows::emit_action(
+                                emit_action_and_show(
                                     app,
                                     workflows::WorkflowActionId::ToggleExpand,
                                     "tray",
@@ -2965,7 +3590,7 @@ pub fn run() {
                                 );
                             }
                             "workflow_open_productivity" => {
-                                workflows::emit_action(
+                                emit_action_and_show(
                                     app,
                                     workflows::WorkflowActionId::OpenProductivityTab,
                                     "tray",
@@ -2973,7 +3598,7 @@ pub fn run() {
                                 );
                             }
                             "workflow_open_prism" => {
-                                workflows::emit_action(
+                                emit_action_and_show(
                                     app,
                                     workflows::WorkflowActionId::OpenPrismTab,
                                     "tray",
@@ -2981,7 +3606,7 @@ pub fn run() {
                                 );
                             }
                             "workflow_quick_task" => {
-                                workflows::emit_action(
+                                emit_action_and_show(
                                     app,
                                     workflows::WorkflowActionId::QuickAddTask,
                                     "tray",
@@ -3003,7 +3628,9 @@ pub fn run() {
                     .build(app)
                     .map_err(|e| e.to_string())?;
 
-                register_global_shortcuts(&app.handle());
+                if let Err(e) = register_global_shortcuts(&app.handle()) {
+                    eprintln!("[PILLAR] Global shortcuts unavailable: {}", e);
+                }
 
                 // Window positioning is a desktop API; ignore failures.
                 if let Some(window) = app.get_webview_window("main") {

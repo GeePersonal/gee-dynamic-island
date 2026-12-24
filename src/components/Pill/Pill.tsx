@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { createPortal } from "react-dom";
 import { motion, useSpring, useTransform, AnimatePresence } from "motion/react";
 import { usePillState } from "../../hooks/usePillState";
 import { useTimer } from "../../hooks/useTimer";
@@ -10,6 +11,7 @@ import { useAudioDevices } from "../../hooks/useAudioDevices";
 import { usePerAppMixer } from "../../hooks/usePerAppMixer";
 import { useNotifications } from "../../hooks/useNotifications";
 import { useBattery } from "../../hooks/useBattery";
+import { useConnectivityEvents } from "../../hooks/useConnectivityEvents";
 import { usePrismAI } from "../../hooks/usePrismAI";
 import { useProductivity } from "../../hooks/useProductivity";
 import { useAppearance, hexToRgba } from "../../hooks/useAppearance";
@@ -18,9 +20,15 @@ import { useAdaptivePolling } from "../../hooks/useAdaptivePolling";
 import { useScreenReader, useAnnounceListChange, ScreenReaderLiveRegions } from "../../hooks/useScreenReader";
 import { useDesktopGestures } from "../../hooks/useDesktopGestures";
 import { useWorkflowEvents } from "../../hooks/useWorkflowEvents";
-import { NotificationToast, NotificationsList, NotificationIndicator } from "./modules/NotificationModule";
-import { BatteryIndicator } from "./modules/BatteryModule";
-import { springConfig, pillDimensions, bootAnimationDuration, idleSlotAnimations, getPillTargetStyle, type PillVisualState, PILL_DURATION_FAST, microInteractions } from "./animations";
+import { NotificationToast, NotificationsList } from "./modules/NotificationModule";
+import { ConnectivityMoment } from "./modules/ConnectivityModule";
+import { BatteryRing, ChargerCable, PLUG_IMPACT_MS, PLUG_ACT_MS, batteryLevelColor } from "./modules/BatteryModule";
+
+/** At or below this battery percentage (unplugged), Gee reminds you to plug in. */
+const GEE_CHARGE_THRESHOLD = 40;
+/** How often the "plug in your charger" reminder repeats while the battery stays low. */
+const GEE_CHARGE_REPEAT_MS = 30 * 1000;
+import { springConfig, pillDimensions, bootAnimationDuration, idleSlotAnimations, getPillTargetStyle, type PillVisualState, PILL_DURATION_FAST, microInteractions, PILL_TOP_GAP, PILL_WINDOW_MARGIN_X, PILL_WINDOW_MARGIN_BOTTOM } from "./animations";
 import { TimerExpanded } from "./modules/TimerModule";
 import { MediaExpanded, MediaIndicator } from "./modules/MediaModule";
 import { QuickSettings } from "./modules/VolumeModule";
@@ -30,15 +38,28 @@ import { SystemMonitor } from "./modules/SystemMonitor";
 import { StateIndicators, TimerMiniProgress } from "./indicators/StateIndicators";
 import { createFocusTrap } from "../../utils/focusTrap";
 import { tauriInvoke } from "../../lib/tauri";
+import { listen } from "@tauri-apps/api/event";
+import { accentFromArtwork } from "../../lib/artworkColor";
 import { fireAndForget } from "../../lib/fireAndForget";
 import { platformApi } from "../../lib/platform";
-import type { PrismAction } from "../../types/prism";
+import { isSameLinkedTask } from "../../lib/productivity/store";
+import { requiresApproval, type PrismAction } from "../../types/prism";
 import type { WorkflowActionEnvelope } from "../../types/workflows";
 import { createPillThemeTokens, resolveReducedMotion } from "./themeTokens";
+import { MaterialLayer, getMaterialSurface } from "./materials";
+import { PillBot } from "./mascot/PillBot";
+import { useBotMood, type BotMood } from "./mascot/useBotMood";
 
-const TIMER_NOTIFICATION_TITLE = "PILLAR Timer Complete";
+const TIMER_NOTIFICATION_TITLE = "GEE Timer Complete";
+
+// Right-click menu sizing. CONTEXT_MENU_ROOM is the space reserved below the
+// collapsed pill while the menu is open (6px gap + up to 3 rows + padding + shadow).
+const CONTEXT_MENU_WIDTH = 168;
+const CONTEXT_MENU_ROOM = 112;
 
 // Tab type for expanded view
+const DUPLICATE_TASK_PREFIX = "Already on your list:";
+
 type ExpandedTab = "timer" | "media" | "notifications" | "settings" | "prism" | "productivity";
 const EXPANDED_TAB_CONFIG: Array<{ id: ExpandedTab; label: string; icon: string; ariaLabel: string; hasBadge?: boolean }> = [
   { id: "timer", label: "Timer", icon: "⏱", ariaLabel: "Timer module" },
@@ -77,6 +98,15 @@ function describeBackupConflicts(
 // True when focus is on an editable field inside the panel that holds unsaved
 // (non-empty) text. Used to avoid collapsing the panel mid-edit, which would
 // unmount the module and silently discard the user's typed task/note/event.
+// Robot-only mode. In the idle pill Gee's centre sits 17px in from the pill's left
+// edge (9px flank inset, -4px margin, half of 24px), so a 34px-wide box centres Gee
+// exactly where it was. The pad leaves room for Gee's hops and waving arms.
+const BOT_ONLY_BOX_WIDTH = 34;
+const BOT_ONLY_WINDOW_PAD = 8;
+
+/** How long the window must stay unfocused before the expanded panel collapses. */
+const BLUR_COLLAPSE_DELAY_MS = 150;
+
 function panelHasUnsavedDraft(container: HTMLElement | null): boolean {
   const el = document.activeElement as HTMLElement | null;
   if (!el || !container || !container.contains(el)) return false;
@@ -276,12 +306,8 @@ export function Pill() {
     clearHistory: clearNotificationHistory,
   } = useNotifications(); // Real-time via Windows NotificationChanged event; fallback poll every 30s
 
-  // Battery hook
-  const {
-    battery,
-    isLow: isBatteryLow,
-    isCritical: isBatteryCritical,
-  } = useBattery(60000); // Poll every 60s (battery changes slowly)
+  // Battery hook (not shown in the pill; still feeds Prism context)
+  const { battery, isCritical: isBatteryCritical, refresh: refreshBattery } = useBattery(60000); // Poll every 60s (battery changes slowly)
 
   const {
     state: productivity,
@@ -304,27 +330,20 @@ export function Pill() {
   // Centralized settings (motion, behavior, timer persistence)
   const { settings: appSettings, update: updateSettings } = useSettings();
 
-  // Album art accent color polling
+  // Album art accent colour, computed from the decoded artwork (see lib/artworkColor).
+  const artworkUrl = media?.artworkUrl;
   const [albumAccentColor, setAlbumAccentColor] = useState<string | null>(null);
   useEffect(() => {
-    if (!appearance.active.useAlbumAccent || !media) {
+    if (!appearance.active.useAlbumAccent || !artworkUrl) {
       setAlbumAccentColor(null);
       return;
     }
     let cancelled = false;
-    (async () => {
-      try {
-        const result = await tauriInvoke<{ r: number; g: number; b: number }>("extract_accent_color");
-        if (!cancelled && result) {
-          const hex = `#${result.r.toString(16).padStart(2, "0")}${result.g.toString(16).padStart(2, "0")}${result.b.toString(16).padStart(2, "0")}`;
-          setAlbumAccentColor(hex);
-        }
-      } catch {
-        // extract_accent_color not available or failed — ignore
-      }
-    })();
+    accentFromArtwork(artworkUrl).then((hex) => {
+      if (!cancelled) setAlbumAccentColor(hex);
+    });
     return () => { cancelled = true; };
-  }, [appearance.active.useAlbumAccent, media?.title, media?.artist]);
+  }, [appearance.active.useAlbumAccent, artworkUrl]);
 
   // Effective accent color: album art override or user setting
   const effectiveAccentColor = (appearance.active.useAlbumAccent && albumAccentColor) ? albumAccentColor : appearance.active.accentColor;
@@ -368,7 +387,8 @@ export function Pill() {
     error: prismError,
     setActionMode: setPrismActionMode,
     setActions: setPrismActions,
-    clearChat: clearPrismChat,
+    clearChat: clearPrismChatBase,
+    appendAssistantMessage: appendPrismNote,
     sendMessage: sendPrismMessage,
   } = usePrismAI({
     timer,
@@ -389,13 +409,13 @@ export function Pill() {
     activeApp: null,
   });
 
-  // Whether to show notification badge in the pill
-  const hasNotificationBadge = appSettings.layout.idle_indicators.notifications && notifications.length > 0 &&
-    (notificationPhase === "showing" || notificationPhase === "idle");
   const themeTokens = createPillThemeTokens({ ...appearance.active, accentColor: effectiveAccentColor });
   const reducedMotion = resolveReducedMotion(appSettings.motion.reduced_motion_override);
   const visibleTabs = EXPANDED_TAB_CONFIG.filter((tab) => appSettings.layout.visible_tabs[tab.id]);
   const safeTabs = visibleTabs.length > 0 ? visibleTabs : EXPANDED_TAB_CONFIG;
+  // Tabs not currently in the strip — offered by the "+" add-tab menu.
+  const hiddenTabs = EXPANDED_TAB_CONFIG.filter((tab) => !safeTabs.includes(tab));
+  const [addTabMenuOpen, setAddTabMenuOpen] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const expandedContentRef = useRef<HTMLDivElement>(null);
@@ -465,15 +485,149 @@ export function Pill() {
   const showTimerInIdle = hasTimerActive && !isExpanded;
   const showMediaInIdle = hasMediaPlaying && !isExpanded && appSettings.layout.idle_indicators.media;
 
-  // Whether to show battery indicator in the idle pill
-  const showBatteryInIdle = battery.hasBattery && appSettings.layout.idle_indicators.battery;
+  // Gee the robot lives on the left flank. When it's on, it dances to music
+  // instead of the separate media bars.
+  const mascotEnabled = appearance.active.mascot;
+
+  // Robot-only mode: double-clicking Gee hides the pill (surface, clock, indicators,
+  // toasts) and leaves just Gee in place; double-clicking Gee again brings it back.
+  // A single click on Gee still expands the pill, after a short wait so a double-click
+  // can cancel it.
+  const [botOnly, setBotOnly] = useState(false);
+  const wasBotOnlyRef = useRef(false);
+  const botOnlyRef = useRef(botOnly);
+  botOnlyRef.current = botOnly;
+  const botClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (botClickTimerRef.current) clearTimeout(botClickTimerRef.current);
+  }, []);
+  // Anything that opens the panel (tray, hotkey) or turns Gee off ends robot-only mode,
+  // so the pill can never be left invisible with no robot to double-click.
+  useEffect(() => {
+    if (botOnly && (isExpanded || !mascotEnabled)) setBotOnly(false);
+  }, [botOnly, isExpanded, mascotEnabled]);
+  const toggleBotOnly = useCallback(() => {
+    const next = !botOnlyRef.current;
+    setBotOnly(next);
+    if (next) handleMouseLeave();
+    else handleMouseEnter();
+    announce(next ? "Pill hidden. Double-click Gee to bring it back." : "Pill shown.");
+  }, [handleMouseEnter, handleMouseLeave, announce]);
+  const handleBotClick = useCallback((e: ReactMouseEvent) => {
+    e.stopPropagation();
+    if (botClickTimerRef.current) {
+      clearTimeout(botClickTimerRef.current);
+      botClickTimerRef.current = null;
+      toggleBotOnly();
+      return;
+    }
+    botClickTimerRef.current = setTimeout(() => {
+      botClickTimerRef.current = null;
+      if (botOnlyRef.current) return;
+      handleClick();
+      triggerActivity();
+    }, 300);
+  }, [toggleBotOnly, handleClick, triggerActivity]);
+
+  const showMediaBars = showMediaInIdle && !mascotEnabled;
+  // Battery ring on the right flank. Yields to the background-state dots, which share that edge.
+  const showBatteryRing = appSettings.layout.idle_indicators.battery && battery.hasBattery && backgroundStates.length === 0;
+
+  // Connect / disconnect moments (charger cable, Wi-Fi, Bluetooth): the pill widens,
+  // the clock steps aside and an animated glyph + label plays in the centre.
+  const { event: connectivityEvent } = useConnectivityEvents({ suppress: isExpanded || isBooting });
+  const hasActivity = !!connectivityEvent && !isExpanded && !isBooting;
+  const hasActivityRef = useRef(hasActivity);
+  hasActivityRef.current = hasActivity;
+  useEffect(() => {
+    if (!connectivityEvent) return;
+    if (connectivityEvent.kind === "power") refreshBattery();
+    const what = connectivityEvent.kind === "power" ? "" : ` ${connectivityEvent.detail ?? ""}`;
+    announce(`${connectivityEvent.label}${what}`.trim());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectivityEvent?.id]);
+  // Keep the window wide a little after the moment ends so the pill's shrink isn't clipped.
+  const [activityWindowWide, setActivityWindowWide] = useState(false);
+  useEffect(() => {
+    if (hasActivity) {
+      setActivityWindowWide(true);
+      return;
+    }
+    const t = setTimeout(() => setActivityWindowWide(false), 700);
+    return () => clearTimeout(t);
+  }, [hasActivity]);
+  const geeReaction: BotMood | null = hasActivity && connectivityEvent
+    ? connectivityEvent.connected ? "happy" : "surprised"
+    : null;
+
+  // "Plug in your charger" reminder: once the battery is at or below GEE_CHARGE_THRESHOLD
+  // and unplugged, Gee carries a charger plug along a cable into the battery ring, which
+  // flashes a blinking bolt — on reaching the threshold, then every GEE_CHARGE_REPEAT_MS.
+  const [chargeAct, setChargeAct] = useState(0); // bumps per act; keys the beam
+  const [geeCharging, setGeeCharging] = useState(false);
+  const [ringPulse, setRingPulse] = useState(0);
+  const geeCanCharge =
+    mascotEnabled && showBatteryRing && !battery.isCharging && battery.percent <= GEE_CHARGE_THRESHOLD;
+  const isExpandedRef = useRef(isExpanded);
+  isExpandedRef.current = isExpanded;
+  useEffect(() => {
+    if (!geeCanCharge) return;
+    const play = () => {
+      if (document.hidden || isExpandedRef.current || hasActivityRef.current) return;
+      setChargeAct((n) => n + 1);
+    };
+    const first = setTimeout(play, 800);
+    const again = setInterval(play, GEE_CHARGE_REPEAT_MS);
+    return () => {
+      clearTimeout(first);
+      clearInterval(again);
+    };
+  }, [geeCanCharge]);
+  useEffect(() => {
+    if (chargeAct === 0) return;
+    setGeeCharging(true);
+    // Under reduced motion there's no cable; the ring prompt plays straight away.
+    const impact = setTimeout(() => setRingPulse((n) => n + 1), reducedMotion ? 0 : PLUG_IMPACT_MS);
+    const done = setTimeout(() => setGeeCharging(false), reducedMotion ? 1500 : PLUG_ACT_MS);
+    return () => {
+      clearTimeout(impact);
+      clearTimeout(done);
+      setGeeCharging(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chargeAct]);
+
+  // The cable is drawn (and the clock steps aside) only with motion allowed.
+  const plugActVisible = geeCharging && mascotEnabled && showBatteryRing && !reducedMotion && !hasActivity;
+
+  const botMood = useBotMood({
+    enabled: mascotEnabled,
+    isHovering,
+    isExpanded,
+    isMediaPlaying: showMediaInIdle,
+    isTimerDone: hasTimerAlert,
+    hasNewNotification: isNewNotification,
+    isChargingBattery: geeCharging,
+    reaction: geeReaction,
+  });
+
+  // Surface texture (glass, matte, carbon, …) for the pill container.
+  const surface = getMaterialSurface(appearance.active.material, appearance.active.opacity / 100, effectiveAccentColor);
+
+  // Short date shown beside the clock while hovering, e.g. "Wed 4".
+  // dateStr changes once a day, so recompute with it.
+  const shortDate = useMemo(
+    () => new Date().toLocaleDateString(undefined, { weekday: "short", day: "numeric" }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [dateStr]
+  );
 
   // Accessible name for the COLLAPSED pill. The visual idle content (clock, timer
-  // countdown, "Done!", battery, notification count) is otherwise invisible to AT,
-  // which would only hear a static "PILLAR Dynamic Island, button". Composed on
+  // countdown, "Done!", notification count) is otherwise invisible to AT,
+  // which would only hear a static "GEE Dynamic Island, button". Composed on
   // focus via aria-label (not a live region) so the clock doesn't spam SR every second.
   const collapsedAriaLabel = useMemo(() => {
-    const parts = [`PILLAR. ${time}.`];
+    const parts = [`GEE. ${time}.`];
     if (timer.isComplete) parts.push("Timer finished.");
     else if (timer.isActive) parts.push(`Timer ${formatTime(timer.remainingSeconds)} remaining.`);
     if (notifications.length > 0) parts.push(`${notifications.length} notification${notifications.length === 1 ? "" : "s"}.`);
@@ -496,6 +650,24 @@ export function Pill() {
       : (startIndex - 1 + ids.length) % ids.length;
     setActiveTab(ids[nextIndex]);
   }, [activeTab, safeTabs]);
+
+  // Re-show a hidden tab and jump straight to it.
+  const restoreTab = useCallback((tabId: ExpandedTab) => {
+    setAddTabMenuOpen(false);
+    setActiveTab(tabId);
+    fireAndForget(updateSettings({ layout: { visible_tabs: { [tabId]: true } } }), "restore tab");
+  }, [updateSettings]);
+
+  const restoreAllTabs = useCallback(() => {
+    setAddTabMenuOpen(false);
+    const allVisible = Object.fromEntries(EXPANDED_TAB_CONFIG.map((tab) => [tab.id, true])) as Record<ExpandedTab, boolean>;
+    fireAndForget(updateSettings({ layout: { visible_tabs: allVisible } }), "restore all tabs");
+  }, [updateSettings]);
+
+  // Don't leave the add-tab menu open across collapse/expand.
+  useEffect(() => {
+    if (!isExpanded) setAddTabMenuOpen(false);
+  }, [isExpanded]);
 
   const { handlers: gestureHandlers, contextMenu, closeContextMenu } = useDesktopGestures({
     enabled: true,
@@ -531,12 +703,22 @@ export function Pill() {
   // Static blur: animating the backdrop-filter radius forced a full-rect Gaussian
   // blur recompute every spring frame on the always-on-top layered window. The
   // idle↔hover delta (10↔14px) is imperceptible, so a constant blur is used.
-  const backdropFilter = "blur(12px)";
+  const backdropFilter = surface.backdropFilter;
+  // Tight shadow that fits inside the window margins (PILL_TOP_GAP above,
+  // PILL_WINDOW_MARGIN_X at the sides, PILL_WINDOW_MARGIN_BOTTOM below). Extents:
+  // ~6px up, ~12px sideways, ~18px down. The old 48px-blur shadow overflowed
+  // the window and was clipped into a visible box around the pill.
   const boxShadow = useTransform(
     shadowOpacity,
     (v) =>
-      `0 4px 24px rgba(0, 0, 0, ${v}), 0 8px 48px rgba(0, 0, 0, ${v * 0.5}), inset 0 1px 1px rgba(255, 255, 255, 0.1)`
+      `0 6px 16px -4px rgba(0, 0, 0, ${Math.min(1, v * 2.2)}), 0 0 0 0.5px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.07)`
   );
+  // Inset for the flank indicators (18px tall) so they sit concentric with the
+  // pill's rounded ends: 9px at idle (36px tall), 11px on hover (40px tall).
+  const flankInset = useTransform(height, (h) => Math.max(6, (h - 18) / 2));
+  // Charger cable anchors: Gee's hand (left flank) → the battery ring's left edge (right flank).
+  const beamFromLeft = useTransform(flankInset, (v) => v + 18);
+  const beamToRight = useTransform(flankInset, (v) => v + 17);
 
   // Boot animation sequence
   useEffect(() => {
@@ -590,17 +772,34 @@ export function Pill() {
   // Update dimensions from current visual state (keeps animations smooth, logic simple)
   useEffect(() => {
     if (isBooting) return;
-    const target = getPillTargetStyle(visualState, {
-      hasMedia: showMediaInIdle,
-      hasBattery: showBatteryInIdle,
-      hasNotifications: hasNotificationBadge,
-    });
+    // Robot-only mode: the (invisible) pill shrinks to a box just big enough for Gee,
+    // which the shrunken window centres on Gee's usual spot. Jump rather than spring,
+    // so Gee doesn't slide while the window moves under it.
+    if (botOnly) {
+      wasBotOnlyRef.current = true;
+      width.jump(BOT_ONLY_BOX_WIDTH);
+      height.jump(pillDimensions.idle.height);
+      return;
+    }
+    const opts = {
+      hasMedia: showMediaBars,
+      hasMascot: mascotEnabled,
+      hasBattery: showBatteryRing,
+      hasActivity,
+    };
+    if (wasBotOnlyRef.current) {
+      wasBotOnlyRef.current = false;
+      const idle = getPillTargetStyle("idle", opts);
+      width.jump(idle.width);
+      height.jump(idle.height);
+    }
+    const target = getPillTargetStyle(visualState, opts);
     width.set(target.width);
     height.set(target.height);
     borderRadiusBottom.set(target.borderRadius);
     borderRadiusTop.set(isNotch ? 0 : target.borderRadius);
     shadowOpacity.set(target.shadow);
-  }, [isBooting, visualState, isNotch, showMediaInIdle, showBatteryInIdle, hasNotificationBadge, width, height, borderRadiusTop, borderRadiusBottom, shadowOpacity]);
+  }, [isBooting, botOnly, visualState, isNotch, showMediaBars, mascotEnabled, showBatteryRing, hasActivity, width, height, borderRadiusTop, borderRadiusBottom, shadowOpacity]);
 
   // Keep window always receiving clicks so the pill is clickable.
   // (Enabling click-through when idle would block mouseenter, so we'd never get hover/click.)
@@ -620,22 +819,54 @@ export function Pill() {
   const idlePillWidth = isExpanded
     ? pillDimensions.expanded.width
     : getPillTargetStyle("idle", {
-        hasMedia: showMediaInIdle,
-        hasBattery: showBatteryInIdle,
-        hasNotifications: hasNotificationBadge,
+        hasMedia: showMediaBars,
+        hasMascot: mascotEnabled,
+        hasBattery: showBatteryRing,
+        hasActivity: activityWindowWide,
       }).width;
+  // The collapsed window is sized for the HOVER pill, not the idle one: hover grows the
+  // pill (taller and wider), and sizing for idle clipped it on every hover.
+  const hoverPillWidth = getPillTargetStyle("hover", {
+    hasMedia: showMediaBars,
+    hasMascot: mascotEnabled,
+    hasBattery: showBatteryRing,
+    hasActivity: activityWindowWide,
+  }).width;
+  const topGap = isNotch ? 0 : PILL_TOP_GAP;
   useEffect(() => {
     const resizeAndCenter = async () => {
-      const pillWidth = isExpanded ? pillDimensions.expanded.width : idlePillWidth;
-      const pillHeight = isExpanded ? pillDimensions.expanded.height : pillDimensions.idle.height;
+      // Robot-only mode: a window just around Gee, so clicks everywhere else reach
+      // whatever is underneath. Its centre is shifted to where Gee sits in the idle pill.
+      if (botOnly) {
+        const ok = await tauriInvoke("resize_and_center", {
+          width: BOT_ONLY_BOX_WIDTH + BOT_ONLY_WINDOW_PAD * 2,
+          height: topGap + pillDimensions.idle.height + BOT_ONLY_WINDOW_PAD,
+          offsetX: -idlePillWidth / 2 + BOT_ONLY_BOX_WIDTH / 2,
+        });
+        if (ok === null) console.error("Failed to resize/position window");
+        return;
+      }
+      const pillWidth = isExpanded
+        ? pillDimensions.expanded.width
+        : Math.max(idlePillWidth, hoverPillWidth);
+      const pillHeight = isExpanded
+        ? pillDimensions.expanded.height
+        : Math.max(pillDimensions.idle.height, pillDimensions.hover.height);
       // Toast is 300-380px wide, so the window must be wide enough to contain it
-      const w = showNotificationToast
-        ? Math.max(pillWidth + 60, 420)
-        : pillWidth + 60;
-      // Toast needs: 10px gap + ~120px toast height + 20px breathing room = ~150px below pill
-      // When collapsed with no toast, use exact pill dimensions to avoid blocking clicks below
-      const extraHeight = isExpanded ? 100 : (showNotificationToast ? 160 : 0);
-      const h = pillHeight + extraHeight;
+      let w = showNotificationToast
+        ? Math.max(pillWidth + PILL_WINDOW_MARGIN_X * 2, 420)
+        : pillWidth + PILL_WINDOW_MARGIN_X * 2;
+      // Toast needs: 10px gap + ~120px toast height + 20px breathing room = ~150px below pill.
+      // Otherwise keep just enough room below for the shadow, so the transparent
+      // window blocks as few clicks as possible.
+      let extraHeight = isExpanded ? 100 : (showNotificationToast ? 160 : PILL_WINDOW_MARGIN_BOTTOM);
+      // Right-click menu on the collapsed pill opens BELOW it, so the window must grow
+      // to hold it — otherwise the menu is clipped by the window edge.
+      if (contextMenu.isOpen && !isExpanded) {
+        w = Math.max(w, CONTEXT_MENU_WIDTH + 16);
+        extraHeight = Math.max(extraHeight, CONTEXT_MENU_ROOM);
+      }
+      const h = topGap + pillHeight + extraHeight;
       const ok = await tauriInvoke("resize_and_center", { width: w, height: h });
       if (ok === null) {
         console.error("Failed to resize/position window");
@@ -643,7 +874,15 @@ export function Pill() {
     };
 
     resizeAndCenter();
-  }, [isExpanded, showNotificationToast, idlePillWidth]);
+  }, [botOnly, isExpanded, showNotificationToast, idlePillWidth, hoverPillWidth, topGap, contextMenu.isOpen]);
+
+  // Close the right-click menu when the user clicks anywhere outside the window
+  // (the in-window overlay only catches clicks inside our own bounds).
+  useEffect(() => {
+    if (!contextMenu.isOpen) return;
+    window.addEventListener("blur", closeContextMenu);
+    return () => window.removeEventListener("blur", closeContextMenu);
+  }, [contextMenu.isOpen, closeContextMenu]);
 
   // Focus trap for expanded state
   useEffect(() => {
@@ -808,6 +1047,10 @@ export function Pill() {
     prevVolumeRef.current = volume;
   }, [volume, announce]);
 
+  // Latest tasks, so Prism's add_task can skip issues that are already on the list.
+  const productivityTasksRef = useRef(productivity.tasks);
+  productivityTasksRef.current = productivity.tasks;
+
   const runPrismAction = useCallback(
     async (action: PrismAction): Promise<string> => {
       const args = action.args ?? {};
@@ -873,7 +1116,17 @@ export function Pill() {
           if (!title) {
             throw new Error("Invalid title for add_task.");
           }
-          addTask(title);
+          const url = typeof args.url === "string" ? args.url : "";
+          const link = url.startsWith("https://github.com/")
+            ? {
+                url,
+                label: typeof args.linkLabel === "string" && args.linkLabel ? args.linkLabel : "GitHub",
+              }
+            : undefined;
+          if (link && productivityTasksRef.current.some((task) => isSameLinkedTask(task, { title, link }))) {
+            return `${DUPLICATE_TASK_PREFIX} ${title}`;
+          }
+          addTask(title, undefined, link);
           return `Task added: ${title}`;
         }
         case "add_note": {
@@ -886,6 +1139,15 @@ export function Pill() {
           return `Note added: ${title}`;
         }
         default:
+          if (requiresApproval(action)) {
+            const result = await tauriInvoke<string>(
+              "github_execute_action",
+              { action },
+              { timeoutMs: 30_000 }
+            );
+            if (result == null) throw new Error("GitHub actions need the desktop app.");
+            return result;
+          }
           throw new Error(`Unsupported action type: ${action.type}`);
       }
     },
@@ -905,15 +1167,57 @@ export function Pill() {
     ]
   );
 
-  // When Actions mode is on and Prism returns actions, run them directly (no extra buttons)
+  // GitHub changes Prism proposed, waiting for an explicit Approve tap.
+  const [pendingPrismActions, setPendingPrismActions] = useState<PrismAction[]>([]);
+  const [runningPrismActionId, setRunningPrismActionId] = useState<string | null>(null);
+
+  const clearPrismChat = useCallback(() => {
+    setPendingPrismActions([]);
+    clearPrismChatBase();
+  }, [clearPrismChatBase]);
+
+  // When Actions mode is on and Prism returns actions, run local ones directly.
+  // Anything that changes an external account (GitHub) is held for approval instead.
   useEffect(() => {
     if (!prismActionMode || prismActions.length === 0) return;
     const toRun = [...prismActions];
     setPrismActions([]);
-    toRun.forEach((action) => {
-      runPrismAction(action).catch(() => {});
+    const needsApproval = toRun.filter(requiresApproval);
+    if (needsApproval.length > 0) setPendingPrismActions(needsApproval);
+    const local = toRun.filter((action) => !requiresApproval(action));
+    void Promise.all(local.map((action) => runPrismAction(action).catch(() => ""))).then((results) => {
+      const skipped = results.filter((result) => result.startsWith(DUPLICATE_TASK_PREFIX)).length;
+      if (skipped > 0) {
+        appendPrismNote(`Skipped ${skipped} task${skipped === 1 ? "" : "s"} already on your list.`);
+      }
     });
-  }, [prismActionMode, prismActions, setPrismActions, runPrismAction]);
+  }, [prismActionMode, prismActions, setPrismActions, runPrismAction, appendPrismNote]);
+
+  const openTaskLink = useCallback((url: string) => {
+    tauriInvoke("open_external_url", { url }).catch(() => {});
+  }, []);
+
+  const approvePrismAction = useCallback(
+    async (action: PrismAction) => {
+      if (runningPrismActionId) return;
+      setRunningPrismActionId(action.id ?? action.type);
+      try {
+        const result = await runPrismAction(action);
+        appendPrismNote(`✓ ${result}`);
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        appendPrismNote(`✗ ${action.label ?? action.type} failed: ${message}`);
+      } finally {
+        setPendingPrismActions((prev) => prev.filter((item) => item !== action));
+        setRunningPrismActionId(null);
+      }
+    },
+    [appendPrismNote, runPrismAction, runningPrismActionId]
+  );
+
+  const dismissPrismAction = useCallback((action: PrismAction) => {
+    setPendingPrismActions((prev) => prev.filter((item) => item !== action));
+  }, []);
 
   const executeWorkflowAction = useCallback((action: WorkflowActionEnvelope) => {
     const tabActionMap: Record<string, ExpandedTab> = {
@@ -995,6 +1299,82 @@ export function Pill() {
     };
   }, [isExpanded, handleClickOutside]);
 
+  // Opening the panel (click, tray, hotkey) takes keyboard focus, so typing works
+  // and so the blur-collapse below fires when the user goes back to their work.
+  useEffect(() => {
+    if (!isExpanded || document.hasFocus()) return;
+    void tauriInvoke("focus_pill_window", undefined, { silent: true });
+  }, [isExpanded]);
+
+  // Collapse when the user switches to another app (browser, VS Code, ...). The
+  // document "click outside" handler above only sees clicks inside this window,
+  // so clicking into another app used to leave the panel open over their work.
+  // Short delay so a focus bounce (e.g. a native dialog) doesn't collapse it.
+  useEffect(() => {
+    if (!isExpanded) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cancel = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+    };
+    const onBlur = () => {
+      cancel();
+      timer = setTimeout(() => {
+        timer = null;
+        if (document.hasFocus()) return;
+        // Keep an unsaved draft rather than unmounting the panel and losing it.
+        // (Alt+Shift+H still hides the pill without losing the draft.)
+        if (panelHasUnsavedDraft(containerRef.current)) return;
+        handleClickOutside();
+      }, BLUR_COLLAPSE_DELAY_MS);
+    };
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", cancel);
+    return () => {
+      cancel();
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", cancel);
+    };
+  }, [isExpanded, handleClickOutside]);
+
+  // Hide / show (Alt+Shift+H, tray, right-click menu). Hiding the OS window keeps
+  // React state alive, so drafts survive; otherwise come back as the resting pill.
+  const visibilityStateRef = useRef({ isExpanded, handleClickOutside, handleMouseLeave, closeContextMenu });
+  visibilityStateRef.current = { isExpanded, handleClickOutside, handleMouseLeave, closeContextMenu };
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    listen<boolean>("pill-visibility", (event) => {
+      if (disposed) return;
+      const s = visibilityStateRef.current;
+      if (event.payload) {
+        // Monitor layout may have changed while hidden.
+        void tauriInvoke("position_window", undefined, { silent: true });
+        return;
+      }
+      s.closeContextMenu();
+      s.handleMouseLeave(); // no mouseleave fires on a hidden window
+      if (s.isExpanded && !panelHasUnsavedDraft(containerRef.current)) {
+        s.handleClickOutside();
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // not running under Tauri
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const hidePill = useCallback(() => {
+    void tauriInvoke("set_pill_hidden", { hidden: true });
+  }, []);
+
   return (
     <>
       {/* Live regions render here (Pill's own useScreenReader instance) so every
@@ -1003,9 +1383,9 @@ export function Pill() {
       <ScreenReaderLiveRegions polite={politeAnnouncement} assertive={assertiveAnnouncement} />
     <motion.div
       ref={containerRef}
-      className="relative cursor-pointer"
+      className={botOnly ? "relative" : "relative cursor-pointer"}
       role={isExpanded ? "dialog" : "button"}
-      aria-label={isExpanded ? "PILLAR Dynamic Island - Expanded" : collapsedAriaLabel}
+      aria-label={isExpanded ? "GEE Dynamic Island - Expanded" : collapsedAriaLabel}
       aria-modal={isExpanded ? "true" : undefined}
       aria-expanded={isExpanded ? "true" : "false"}
       tabIndex={isExpanded ? -1 : 0}
@@ -1013,28 +1393,34 @@ export function Pill() {
         width,
         height,
         borderRadius,
-        backdropFilter,
-        WebkitBackdropFilter: backdropFilter,
-        boxShadow,
+        backdropFilter: botOnly ? "none" : backdropFilter,
+        WebkitBackdropFilter: botOnly ? "none" : backdropFilter,
+        boxShadow: botOnly ? "none" : boxShadow,
         overflow: "visible",
-        background: isBooting && bootPhase === "dot"
+        marginTop: topGap,
+        background: botOnly
+          ? "transparent"
+          : isBooting && bootPhase === "dot"
           ? "radial-gradient(circle, rgba(255,255,255,0.8) 0%, rgba(200,200,200,0.6) 100%)"
-          : `linear-gradient(135deg, var(--pillar-surface-primary) 0%, var(--pillar-surface-secondary) 60%, rgba(15, 15, 18, 0.95) 100%)`,
-        border: `1px solid ${themeTokens.borderColor}`,
+          : surface.background,
+        border: botOnly ? "none" : surface.border,
       }}
+      // Tactile press on the collapsed pill.
+      whileTap={!isExpanded && !reducedMotion && !botOnly ? { scale: 0.96 } : undefined}
       initial={{ opacity: 0, scale: 0 }}
       animate={{ 
         opacity: 1, 
         scale: 1,
       }}
       transition={reducedMotion ? { duration: 0.1, ease: "easeOut" } : springConfig.bouncy}
-      onMouseEnter={handleMouseEnter}
+      onMouseEnter={botOnly ? undefined : handleMouseEnter}
       onMouseLeave={handleMouseLeave}
       onPointerDown={gestureHandlers.onPointerDown}
       onPointerMove={gestureHandlers.onPointerMove}
       onPointerUp={gestureHandlers.onPointerUp}
-      onContextMenu={gestureHandlers.onContextMenu}
+      onContextMenu={botOnly ? (e) => e.preventDefault() : gestureHandlers.onContextMenu}
       onClick={() => {
+        if (botOnly) return; // only a double-click on Gee brings the pill back
         handleClick();
         triggerActivity(); // Mark user as active
       }}
@@ -1048,35 +1434,19 @@ export function Pill() {
         }
       }}
     >
-      {/* Glass overlay for depth */}
-      <motion.div
-        className="absolute inset-0 rounded-[inherit] pointer-events-none"
-        style={{
-          background: "linear-gradient(180deg, rgba(255,255,255,0.08) 0%, rgba(255,255,255,0) 50%)",
-          borderRadius,
-        }}
-      />
-
-      {/* Subtle border */}
-      <motion.div
-        className="absolute inset-0 rounded-[inherit] pointer-events-none"
-        style={{
-          border: "1px solid rgba(255, 255, 255, 0.08)",
-          borderRadius,
-        }}
-      />
-
-      {/* Inner glow on top edge */}
-      <motion.div
-        className="absolute inset-x-0 top-0 h-[1px] rounded-t-[inherit] pointer-events-none"
-        style={{
-          background: "linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.15) 50%, transparent 100%)",
-          borderRadius,
-        }}
-      />
+      {/* Surface texture + lighting for the chosen material (see materials.tsx). */}
+      {!(isBooting && bootPhase === "dot") && !botOnly && (
+        <MaterialLayer
+          material={appearance.active.material}
+          accent={effectiveAccentColor}
+          borderRadius={borderRadius}
+          sweep={isHovering && !isExpanded}
+          reducedMotion={reducedMotion}
+        />
+      )}
 
       {/* Timer progress ring around pill (when timer active in idle/hover) */}
-      {showTimerInIdle && (
+      {showTimerInIdle && !botOnly && (
         <TimerMiniProgress 
           progress={timerProgress} 
           width={width}
@@ -1085,7 +1455,7 @@ export function Pill() {
       )}
 
       {/* Background state indicators */}
-      {backgroundStates.length > 0 && !isExpanded && (
+      {backgroundStates.length > 0 && !isExpanded && !botOnly && (
         <StateIndicators states={backgroundStates} position="right" />
       )}
 
@@ -1094,7 +1464,7 @@ export function Pill() {
           X button → dismiss only. Do NOT add an onClick(Capture) on this wrapper:
           a capture-phase handler swallows the X button's stopPropagation and
           ends up activating the app every time the user tries to dismiss. */}
-      {!isExpanded && (notificationPhase === "incoming" || notificationPhase === "absorbing") && latestNotification && (
+      {!isExpanded && !botOnly && (notificationPhase === "incoming" || notificationPhase === "absorbing") && latestNotification && (
         <div
           className="absolute left-1/2 -translate-x-1/2 z-[100]"
           style={{ top: "calc(100% + 10px)" }}
@@ -1121,29 +1491,41 @@ export function Pill() {
         </div>
       )}
 
-      {/* Idle/Hover Content */}
+      {/* Idle/Hover Content.
+          Layout: clock pinned to the exact centre of the pill; Gee / media bars on
+          the left flank and the battery ring on the right, inset to sit concentric with the
+          pill's rounded ends. The pill grows symmetrically (getPillTargetStyle), so
+          the clock never drifts off-centre when an indicator appears. */}
       {!isBooting && !isExpanded && (
         <div
           ref={pillToggleRef}
-          className="absolute inset-0 flex items-center pointer-events-none select-none px-4"
-          style={{
-            fontVariantNumeric: "tabular-nums",
-            fontSize: "18px",
-            fontWeight: 600,
-            letterSpacing: "0.02em",
-          }}
+          className="absolute inset-0 pointer-events-none select-none"
         >
-          {/* Left side: Media indicator — animate width so center slides left when media stops */}
+          {/* Left flank: Gee the robot, or media playing bars when Gee is off */}
           <motion.div
-            className="flex items-center flex-shrink-0 min-w-0 overflow-hidden"
-            animate={{ width: showMediaInIdle ? 32 : 0 }}
-            transition={idleSlotAnimations.transition}
+            className="absolute inset-y-0 flex items-center"
+            style={{ left: flankInset }}
           >
-            <AnimatePresence mode="wait">
-              {showMediaInIdle && (
+            <AnimatePresence>
+              {mascotEnabled && (
+                <motion.div
+                  key="gee"
+                  className="flex items-center pointer-events-auto cursor-pointer"
+                  style={{ marginLeft: -4 }}
+                  title={botOnly ? "Double-click to bring the pill back" : "Double-click to hide the pill"}
+                  onClick={handleBotClick}
+                  initial={idleSlotAnimations.left.initial}
+                  animate={idleSlotAnimations.left.animate}
+                  exit={idleSlotAnimations.left.exit}
+                  transition={idleSlotAnimations.transition}
+                >
+                  <PillBot mood={botMood} accent={effectiveAccentColor} size={24} reducedMotion={reducedMotion} />
+                </motion.div>
+              )}
+              {showMediaBars && (
                 <motion.div
                   key="media"
-                  className="flex items-center flex-shrink-0"
+                  className="flex items-center"
                   initial={idleSlotAnimations.left.initial}
                   animate={idleSlotAnimations.left.animate}
                   exit={idleSlotAnimations.left.exit}
@@ -1155,18 +1537,28 @@ export function Pill() {
             </AnimatePresence>
           </motion.div>
 
-          {/* Center: Time and timer — layout so position animates when left/right slots appear or disappear */}
+          {!botOnly && (<>
+          {/* Centre: clock / timer countdown / timer done.
+              Steps aside while Gee runs the charger cable across the pill, and for
+              connect / disconnect moments. */}
           <motion.div
-            layout
-            className="flex items-center justify-center gap-2 flex-1 min-w-0 overflow-hidden"
-            transition={idleSlotAnimations.transition}
+            className="absolute inset-0 flex items-center justify-center"
+            animate={plugActVisible || hasActivity ? { opacity: 0, scale: 0.9, filter: "blur(2px)" } : { opacity: 1, scale: 1, filter: "blur(0px)" }}
+            transition={{ duration: 0.25, ease: "easeOut" }}
+            style={{
+              fontFamily: '"Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif',
+              fontVariantNumeric: "tabular-nums",
+              fontSize: "15px",
+              fontWeight: 600,
+              letterSpacing: "0.03em",
+              lineHeight: 1,
+            }}
           >
-            <AnimatePresence mode="wait">
+            <AnimatePresence mode="wait" initial={false}>
               {hasTimerActive && !hasTimerAlert && (
                 <motion.span
                   key="timer"
                   className="text-green-400"
-                  style={{ textShadow: "0 0 8px rgba(34, 197, 94, 0.4)" }}
                   initial={idleSlotAnimations.center.initial}
                   animate={idleSlotAnimations.center.animate}
                   exit={idleSlotAnimations.center.exit}
@@ -1179,7 +1571,6 @@ export function Pill() {
                 <motion.span
                   key="alert"
                   className="text-red-400"
-                  style={{ textShadow: "0 0 8px rgba(239, 68, 68, 0.5)" }}
                   initial={idleSlotAnimations.center.initial}
                   animate={{
                     ...idleSlotAnimations.center.animate,
@@ -1198,65 +1589,90 @@ export function Pill() {
               {!hasTimerActive && !hasTimerAlert && (
                 <motion.span
                   key="time"
-                  className="inline-flex items-baseline"
-                  style={{ fontVariantNumeric: "tabular-nums" }}
+                  className="inline-flex items-center text-white/95"
                   initial={idleSlotAnimations.center.initial}
                   animate={idleSlotAnimations.center.animate}
                   exit={idleSlotAnimations.center.exit}
                   transition={idleSlotAnimations.transition}
                 >
-                  {time.length > 0 ? (
-                    <>
-                      <span style={{ color: effectiveAccentColor, textShadow: `0 0 10px ${hexToRgba(effectiveAccentColor, 0.5)}` }}>
-                        {time[0]}
+                  {/* Digits in white; the separator is dimmed and nudged up so it
+                      sits optically centred between the digits. */}
+                  {time.split("").map((ch, i) =>
+                    /\d/.test(ch) ? (
+                      <span key={i}>{ch}</span>
+                    ) : (
+                      <span
+                        key={i}
+                        className="text-white/45"
+                        style={{ margin: "0 1px", position: "relative", top: "-0.07em" }}
+                      >
+                        {ch}
                       </span>
-                      <span style={{ color: "#ffffff", textShadow: "0 1px 2px rgba(0,0,0,0.3)" }}>
-                        {time.slice(1)}
-                      </span>
-                    </>
-                  ) : (
-                    <span style={{ color: "#ffffff" }}>{time}</span>
+                    )
                   )}
+                  {/* Date slides out beside the clock on hover */}
+                  <AnimatePresence initial={false}>
+                    {isHovering && (
+                      <motion.span
+                        key="date"
+                        className="overflow-hidden whitespace-nowrap text-white/50"
+                        style={{ fontSize: "12px", fontWeight: 500, letterSpacing: 0 }}
+                        initial={{ opacity: 0, width: 0, marginLeft: 0 }}
+                        animate={{ opacity: 1, width: "auto", marginLeft: 8 }}
+                        exit={{ opacity: 0, width: 0, marginLeft: 0 }}
+                        transition={idleSlotAnimations.transition}
+                      >
+                        {shortDate}
+                      </motion.span>
+                    )}
+                  </AnimatePresence>
                 </motion.span>
               )}
             </AnimatePresence>
           </motion.div>
 
-          {/* Right side: Battery + Notification badge — fixed animated width so center clock stays centered */}
-          <motion.div
-            className="flex items-center justify-end flex-shrink-0 overflow-hidden gap-1"
-            animate={{
-              width:
-                showBatteryInIdle && hasNotificationBadge ? (isHovering ? 74 : 48) :
-                showBatteryInIdle ? (isHovering ? 48 : 22) :
-                hasNotificationBadge ? 28 :
-                0,
-            }}
-            transition={idleSlotAnimations.transition}
-          >
+          {/* Centre: connect / disconnect moment (charger, Wi-Fi, Bluetooth) */}
+          <div className="absolute inset-0 flex items-center justify-center">
             <AnimatePresence mode="wait">
-              {showBatteryInIdle && (
-                <BatteryIndicator
-                  key="battery"
-                  battery={battery}
-                  isLow={isBatteryLow}
-                  isCritical={isBatteryCritical}
-                  showPercent={isHovering}
+              {hasActivity && connectivityEvent && (
+                <ConnectivityMoment
+                  key={connectivityEvent.id}
+                  event={connectivityEvent}
+                  batteryPercent={battery.percent}
+                  reducedMotion={reducedMotion}
                 />
               )}
             </AnimatePresence>
-            <AnimatePresence mode="wait">
-              {hasNotificationBadge && notifications.length > 0 && (
-                <NotificationIndicator
-                  key="notification-badge"
-                  count={notifications.length}
-                  appName={notifications[0]?.appName || "App"}
-                  isNew={isNewNotification}
-                  layoutId={undefined}
+          </div>
+
+          {/* Right flank: battery ring */}
+          <motion.div
+            className="absolute inset-y-0 flex items-center"
+            style={{ right: flankInset }}
+          >
+            <AnimatePresence>
+              {showBatteryRing && (
+                <BatteryRing
+                  key="battery"
+                  battery={battery}
+                  isCritical={isBatteryCritical}
+                  reducedMotion={reducedMotion}
+                  pulseKey={ringPulse}
                 />
               )}
             </AnimatePresence>
           </motion.div>
+
+          {/* Gee plugs a charger cable into the battery ring */}
+          {plugActVisible && (
+            <ChargerCable
+              key={chargeAct}
+              fromLeft={beamFromLeft}
+              toRight={beamToRight}
+              color={batteryLevelColor(battery.percent)}
+            />
+          )}
+          </>)}
         </div>
       )}
 
@@ -1267,7 +1683,7 @@ export function Pill() {
             ref={expandedContentRef}
             className="absolute inset-0 flex flex-col p-2.5"
             role="region"
-            aria-label="PILLAR expanded content"
+            aria-label="GEE expanded content"
             onClick={(e) => e.stopPropagation()}
             onPointerDown={(e) => e.stopPropagation()}
             initial={{ opacity: 0 }}
@@ -1278,13 +1694,19 @@ export function Pill() {
             {/* Header row with time - time as single unit */}
             <div className="flex items-center justify-between mb-1.5">
               <div className="flex items-center gap-pill-md">
-                <div
-                  className="w-6 h-6 rounded-full flex items-center justify-center flex-shrink-0"
-                  style={{ background: `linear-gradient(to bottom right, ${hexToRgba(effectiveAccentColor, 0.4)}, ${hexToRgba(effectiveAccentColor, 0.2)})` }}
-                >
-                  <span className="text-white text-pill-xs font-bold">P</span>
-                </div>
-                <span className="text-white text-pill-md font-semibold tracking-wide">PILLAR</span>
+                {mascotEnabled ? (
+                  <div className="w-6 h-6 flex items-center justify-center flex-shrink-0">
+                    <PillBot mood="happy" accent={effectiveAccentColor} size={24} reducedMotion={reducedMotion} />
+                  </div>
+                ) : (
+                  <div
+                    className="w-6 h-6 rounded-full flex items-center justify-center flex-shrink-0"
+                    style={{ background: `linear-gradient(to bottom right, ${hexToRgba(effectiveAccentColor, 0.4)}, ${hexToRgba(effectiveAccentColor, 0.2)})` }}
+                  >
+                    <span className="text-white text-pill-xs font-bold">P</span>
+                  </div>
+                )}
+                <span className="text-white text-pill-md font-semibold tracking-wide">GEE</span>
               </div>
 
               <span
@@ -1295,11 +1717,12 @@ export function Pill() {
               </span>
             </div>
 
-            {/* Tab Navigation */}
-            <div 
-              className="flex gap-pill-xs mb-1.5 p-pill-xs bg-pill-muted-lightest rounded-pill-md"
+            {/* Tab Navigation (+ "add tab" button when some tabs are hidden) */}
+            <div className="relative flex items-stretch gap-pill-xs mb-1.5">
+            <div
+              className="flex flex-1 min-w-0 gap-pill-xs p-pill-xs bg-pill-muted-lightest rounded-pill-md"
               role="tablist"
-              aria-label="PILLAR modules"
+              aria-label="GEE modules"
             >
               {safeTabs.map(tab => (
                 <motion.button
@@ -1336,6 +1759,79 @@ export function Pill() {
                   )}
                 </motion.button>
               ))}
+            </div>
+
+              {/* Add-tab button: the visibility toggles live in the Settings tab, so if
+                  Settings itself is hidden there was no way back. This lists every
+                  hidden tab and restores it with one click. */}
+              {hiddenTabs.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className={`flex-shrink-0 w-7 rounded-pill-md text-[15px] leading-none font-medium transition-colors ${
+                      addTabMenuOpen ? "bg-white/15 text-white" : "bg-pill-muted-lightest text-white/70 hover:text-white hover:bg-white/10"
+                    }`}
+                    aria-label={`Add a hidden tab (${hiddenTabs.length} hidden)`}
+                    aria-haspopup="menu"
+                    aria-expanded={addTabMenuOpen}
+                    title="Add tab"
+                    onClick={() => setAddTabMenuOpen((open) => !open)}
+                  >
+                    +
+                  </button>
+
+                  <AnimatePresence>
+                    {addTabMenuOpen && (
+                      <>
+                        {/* Click-away catcher */}
+                        <div className="fixed inset-0 z-[60]" onClick={() => setAddTabMenuOpen(false)} />
+                        <motion.div
+                          role="menu"
+                          aria-label="Hidden tabs"
+                          className="absolute right-0 top-[calc(100%+4px)] z-[61] min-w-[150px] rounded-xl p-1 border border-white/10"
+                          style={{
+                            background: "rgba(24, 24, 28, 0.97)",
+                            boxShadow: "0 6px 16px -4px rgba(0,0,0,0.5), 0 0 0 0.5px rgba(0,0,0,0.6)",
+                          }}
+                          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.97 }}
+                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                          exit={{ opacity: 0 }}
+                          transition={{ duration: 0.12, ease: "easeOut" }}
+                        >
+                          <span className="block px-2.5 pt-1 pb-0.5 text-[10px] uppercase tracking-wider text-white/45">
+                            Add tab
+                          </span>
+                          {hiddenTabs.map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              role="menuitem"
+                              className="w-full flex items-center gap-2 text-left text-[12px] text-white/85 px-2.5 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition-colors"
+                              onClick={() => restoreTab(tab.id)}
+                            >
+                              <span className="w-4 text-center" aria-hidden="true">{tab.icon}</span>
+                              {tab.label}
+                            </button>
+                          ))}
+                          {hiddenTabs.length > 1 && (
+                            <>
+                              <div className="h-px bg-white/10 my-1 mx-1" />
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="w-full text-left text-[12px] text-white/70 px-2.5 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition-colors"
+                                onClick={restoreAllTabs}
+                              >
+                                Show all tabs
+                              </button>
+                            </>
+                          )}
+                        </motion.div>
+                      </>
+                    )}
+                  </AnimatePresence>
+                </>
+              )}
             </div>
 
             {/* Main content area - Tabbed modules */}
@@ -1539,6 +2035,10 @@ export function Pill() {
                       onSendMessage={sendPrismMessage}
                       onToggleActionMode={setPrismActionMode}
                       onClearChat={clearPrismChat}
+                      pendingActions={pendingPrismActions}
+                      runningActionId={runningPrismActionId}
+                      onApproveAction={approvePrismAction}
+                      onDismissAction={dismissPrismAction}
                       activeAppContext={activeAppContext}
                       onToggleActiveAppContext={toggleActiveAppContext}
                     />
@@ -1560,6 +2060,7 @@ export function Pill() {
                     <ProductivityModule
                       state={productivity}
                       onAddTask={addTask}
+                      onOpenTaskLink={openTaskLink}
                       onToggleTask={toggleTask}
                       onRemoveTask={removeTask}
                       onClearCompleted={clearCompletedTasks}
@@ -1593,7 +2094,14 @@ export function Pill() {
         )}
       </AnimatePresence>
 
-      {contextMenu.isOpen && (
+    </motion.div>
+
+      {/* Right-click menu. Portalled to <body> so it is not positioned/clipped by the
+          pill (whose transform makes `position: fixed` relative to the pill itself).
+          On the collapsed pill it drops down centred below the pill — the window grows
+          to make room (see resizeAndCenter). When expanded it opens at the cursor,
+          clamped so it stays inside the window. */}
+      {contextMenu.isOpen && createPortal(
         <div
           className="fixed inset-0 z-[120]"
           onClick={closeContextMenu}
@@ -1602,59 +2110,61 @@ export function Pill() {
             closeContextMenu();
           }}
         >
-          <div
-            className="absolute min-w-[150px] rounded-md border border-white/15 bg-black/85 backdrop-blur-md p-1.5"
-            style={{ left: contextMenu.x, top: contextMenu.y }}
+          <motion.div
+            role="menu"
+            className="absolute rounded-xl p-1 border border-white/10"
+            style={{
+              width: CONTEXT_MENU_WIDTH,
+              background: "rgba(24, 24, 28, 0.97)",
+              boxShadow: "0 6px 16px -4px rgba(0,0,0,0.5), 0 0 0 0.5px rgba(0,0,0,0.6)",
+              ...(isExpanded
+                ? {
+                    left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - CONTEXT_MENU_WIDTH - 8)),
+                    top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 140)),
+                  }
+                : {
+                    left: `calc(50% - ${CONTEXT_MENU_WIDTH / 2}px)`,
+                    top: topGap + pillDimensions.hover.height + 6,
+                  }),
+            }}
+            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            transition={{ duration: 0.12, ease: "easeOut" }}
           >
-            <button
-              type="button"
-              className="w-full text-left text-[11px] text-white/85 px-2 py-1 rounded hover:bg-white/10"
-              onClick={() => {
-                void triggerWorkflowAction("toggle_expand");
-                closeContextMenu();
-              }}
-            >
-              {isExpanded ? "Collapse" : "Expand"}
-            </button>
-            <button
-              type="button"
-              className="w-full text-left text-[11px] text-white/85 px-2 py-1 rounded hover:bg-white/10"
-              onClick={() => {
-                void triggerWorkflowAction("open_productivity_tab");
-                closeContextMenu();
-              }}
-            >
-              Open productivity
-            </button>
-            {isExpanded && (
-              <>
-                <button
-                  type="button"
-                  className="w-full text-left text-[11px] text-white/85 px-2 py-1 rounded hover:bg-white/10"
-                  onClick={() => {
-                    goToTab(-1);
-                    closeContextMenu();
-                  }}
-                >
-                  Previous tab
-                </button>
-                <button
-                  type="button"
-                  className="w-full text-left text-[11px] text-white/85 px-2 py-1 rounded hover:bg-white/10"
-                  onClick={() => {
-                    goToTab(1);
-                    closeContextMenu();
-                  }}
-                >
-                  Next tab
-                </button>
-              </>
-            )}
-          </div>
-        </div>
+            {[
+              {
+                label: isExpanded ? "Collapse" : "Expand",
+                run: () => void triggerWorkflowAction("toggle_expand"),
+              },
+              {
+                label: "Open productivity",
+                run: () => void triggerWorkflowAction("open_productivity_tab"),
+              },
+              ...(isExpanded
+                ? [
+                    { label: "Previous tab", run: () => goToTab(-1) },
+                    { label: "Next tab", run: () => goToTab(1) },
+                  ]
+                : []),
+              { label: "Hide  (Alt+Shift+H)", run: hidePill },
+            ].map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                role="menuitem"
+                className="w-full text-left text-[12px] text-white/85 px-2.5 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition-colors"
+                onClick={() => {
+                  item.run();
+                  closeContextMenu();
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </motion.div>
+        </div>,
+        document.body
       )}
-
-    </motion.div>
     </>
   );
 }
