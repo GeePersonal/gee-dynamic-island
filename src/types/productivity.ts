@@ -1,11 +1,19 @@
 export type ProductivityStatus = "idle" | "loading" | "conflict" | "degraded";
 
+/** Where a task came from, e.g. a GitHub issue. Opens in the browser from the task list. */
+export interface TaskLink {
+  url: string;
+  /** Short chip text, e.g. "pillar#12". */
+  label: string;
+}
+
 export interface TaskItem {
   id: string;
   title: string;
   completed: boolean;
   dueAt?: number;
   priority: "low" | "medium" | "high";
+  link?: TaskLink;
   createdAt: number;
   updatedAt: number;
 }

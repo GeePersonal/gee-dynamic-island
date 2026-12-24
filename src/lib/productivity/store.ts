@@ -5,6 +5,7 @@ import {
   type ProductivitySnapshot,
   type ProductivityState,
   type TaskItem,
+  type TaskLink,
 } from "../../types/productivity";
 
 export const PRODUCTIVITY_STORAGE_KEY = "pillar_productivity_state_v1";
@@ -36,6 +37,13 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
+function validateTaskLink(raw: unknown): TaskLink | undefined {
+  if (!isObject(raw)) return undefined;
+  if (typeof raw.url !== "string" || !raw.url.startsWith("https://github.com/")) return undefined;
+  const label = typeof raw.label === "string" && raw.label.trim() ? raw.label.slice(0, 60) : "GitHub";
+  return { url: raw.url.slice(0, 300), label };
+}
+
 function validateTask(raw: unknown): TaskItem | null {
   if (!isObject(raw)) return null;
   if (!isNonEmptyString(raw.id) || typeof raw.title !== "string") return null;
@@ -50,6 +58,7 @@ function validateTask(raw: unknown): TaskItem | null {
     completed: raw.completed,
     dueAt: isFiniteNumber(raw.dueAt) ? raw.dueAt : undefined,
     priority: validPriority,
+    link: validateTaskLink(raw.link),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   };
@@ -128,7 +137,7 @@ export function saveProductivityState(state: ProductivityState): void {
   }
 }
 
-export function createTask(title: string, dueAt?: number): TaskItem {
+export function createTask(title: string, dueAt?: number, link?: TaskLink): TaskItem {
   const now = Date.now();
   return {
     id: `task-${now}-${Math.random().toString(36).slice(2, 8)}`,
@@ -136,6 +145,7 @@ export function createTask(title: string, dueAt?: number): TaskItem {
     completed: false,
     dueAt,
     priority: "medium",
+    link: validateTaskLink(link),
     createdAt: now,
     updatedAt: now,
   };
@@ -175,4 +185,18 @@ export function toProductivitySnapshot(state: ProductivityState): ProductivitySn
     exportedAt: Date.now(),
     state,
   };
+}
+
+/** Same GitHub link and same title: re-importing an issue shouldn't duplicate it,
+ *  but a different task about the same issue ("write tests for #72") is allowed. */
+export function isSameLinkedTask(
+  a: Pick<TaskItem, "title" | "link">,
+  b: Pick<TaskItem, "title" | "link">
+): boolean {
+  return (
+    !!a.link &&
+    !!b.link &&
+    a.link.url === b.link.url &&
+    a.title.trim().toLowerCase() === b.title.trim().slice(0, 120).toLowerCase()
+  );
 }

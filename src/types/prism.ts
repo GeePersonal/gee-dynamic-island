@@ -1,5 +1,5 @@
 export const MAX_CHAT_MESSAGES = 12;
-export const MAX_MESSAGE_CHARS = 800;
+export const MAX_MESSAGE_CHARS = 1600;
 export const MAX_CONTEXT_CHARS = 1800;
 export const MAX_NOTIFICATIONS_IN_CONTEXT = 3;
 export const MAX_AUDIO_SESSIONS_IN_CONTEXT = 4;
@@ -44,4 +44,9 @@ export interface PrismChatResponse {
   reply: string;
   actions?: PrismAction[];
   usage?: PrismUsage;
+}
+
+/** GitHub changes always need an explicit approval tap, even with Actions on. */
+export function requiresApproval(action: PrismAction): boolean {
+  return action.type.startsWith("github_");
 }

@@ -5,16 +5,18 @@ import {
   createEmptyProductivityState,
   createNote,
   createTask,
+  isSameLinkedTask,
   loadProductivityState,
   saveProductivityState,
   toProductivitySnapshot,
 } from "../lib/productivity/store";
-import type { NoteItem, ProductivityState, TaskItem } from "../types/productivity";
+import type { NoteItem, ProductivityState, TaskItem, TaskLink } from "../types/productivity";
 import type { SyncValidationResult } from "../types/sync";
 
 interface UseProductivityReturn {
   state: ProductivityState;
-  addTask: (title: string, dueAt?: number) => void;
+  /** Adds a task. A linked task with the same link and title as an existing one is skipped. */
+  addTask: (title: string, dueAt?: number, link?: TaskLink) => void;
   toggleTask: (taskId: string) => void;
   removeTask: (taskId: string) => void;
   addNote: (title: string, content: string) => void;
@@ -45,11 +47,16 @@ export function useProductivity(): UseProductivityReturn {
     saveProductivityState(state);
   }, [state]);
 
-  const addTask = useCallback((title: string, dueAt?: number) => {
+  const addTask = useCallback((title: string, dueAt?: number, link?: TaskLink) => {
     const trimmed = title.trim();
     if (!trimmed) return;
-    const nextTask = createTask(trimmed, dueAt);
-    setState((prev) => withUpdatedState(prev, { tasks: [nextTask, ...prev.tasks] }));
+    const nextTask = createTask(trimmed, dueAt, link);
+    setState((prev) => {
+      if (nextTask.link && prev.tasks.some((task) => isSameLinkedTask(task, nextTask))) {
+        return prev;
+      }
+      return withUpdatedState(prev, { tasks: [nextTask, ...prev.tasks] });
+    });
   }, []);
 
   const toggleTask = useCallback((taskId: string) => {

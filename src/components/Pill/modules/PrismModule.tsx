@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { microInteractions } from "../animations";
-import type { PrismChatMessage, PrismUsage } from "../../../types/prism";
+import type { PrismAction, PrismChatMessage, PrismUsage } from "../../../types/prism";
 
 interface PrismModuleProps {
   messages: PrismChatMessage[];
@@ -12,6 +12,12 @@ interface PrismModuleProps {
   onSendMessage: (message: string) => Promise<void>;
   onToggleActionMode: (enabled: boolean) => void;
   onClearChat: () => void;
+  /** Proposed changes (e.g. GitHub) that wait for an explicit Approve tap. */
+  pendingActions: PrismAction[];
+  /** id of the action currently running, if any. */
+  runningActionId: string | null;
+  onApproveAction: (action: PrismAction) => void;
+  onDismissAction: (action: PrismAction) => void;
   /** Whether Prism may read the foreground app (title + exe) for context. */
   activeAppContext: boolean;
   onToggleActiveAppContext: (enabled: boolean) => void;
@@ -34,6 +40,10 @@ export function PrismModule({
   onSendMessage,
   onToggleActionMode,
   onClearChat,
+  pendingActions,
+  runningActionId,
+  onApproveAction,
+  onDismissAction,
   activeAppContext,
   onToggleActiveAppContext,
 }: PrismModuleProps) {
@@ -43,7 +53,7 @@ export function PrismModule({
   useEffect(() => {
     if (!scrollRef.current) return;
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [messages, isLoading]);
+  }, [messages, isLoading, pendingActions.length]);
 
   return (
     <div className="flex flex-col h-full min-h-0 w-full max-w-full">
@@ -53,7 +63,7 @@ export function PrismModule({
         <div className="flex items-center gap-1">
           <span
             className="text-[9px] text-white/45 px-1 py-0.5 rounded bg-white/10"
-            title="When on, Prism can directly control timer, media, and volume."
+            title="When on, Prism can directly control timer, media, and volume. GitHub changes always ask for your approval first."
           >
             {actionMode ? "auto-runs actions" : "chat only"}
           </span>
@@ -102,7 +112,7 @@ export function PrismModule({
         >
           {messages.length === 0 && (
             <div className="text-white/60 text-[12px] leading-relaxed text-center py-12">
-              Ask Prism about timer, media, notifications, or settings.
+              Ask Prism about timer, media, notifications, settings, or your GitHub.
             </div>
           )}
 
@@ -130,6 +140,45 @@ export function PrismModule({
               <span>Prism is thinking...</span>
             </div>
           )}
+
+          {pendingActions.map((action, index) => {
+            const key = action.id ?? `${action.type}-${index}`;
+            const isRunning = runningActionId === (action.id ?? action.type);
+            return (
+              <div
+                key={key}
+                className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-2"
+              >
+                <p className="text-[10px] uppercase tracking-wider text-amber-200/80 mb-0.5">
+                  Needs your approval
+                </p>
+                <p className="text-[12px] text-white font-medium">{action.label ?? action.type}</p>
+                {action.description && action.description !== action.label && (
+                  <p className="text-[11px] text-white/70 whitespace-pre-wrap break-words mt-0.5">
+                    {action.description}
+                  </p>
+                )}
+                <div className="flex gap-1.5 mt-2">
+                  <motion.button
+                    className="px-2.5 py-1 rounded text-[11px] bg-green-500/35 hover:bg-green-500/45 text-white border border-green-400/40 disabled:opacity-50"
+                    disabled={runningActionId !== null}
+                    onClick={() => onApproveAction(action)}
+                    {...microInteractions.button}
+                  >
+                    {isRunning ? "Running..." : "Approve"}
+                  </motion.button>
+                  <motion.button
+                    className="px-2.5 py-1 rounded text-[11px] bg-white/10 hover:bg-white/15 text-white/70 disabled:opacity-50"
+                    disabled={isRunning}
+                    onClick={() => onDismissAction(action)}
+                    {...microInteractions.button}
+                  >
+                    Cancel
+                  </motion.button>
+                </div>
+              </div>
+            );
+          })}
 
           {error && (
             <div className="text-[11px] text-red-300 bg-red-500/25 border border-red-500/40 rounded-lg px-3 py-2 mb-2">

@@ -91,53 +91,11 @@ if (typeof window !== "undefined") {
 }
 
 // =============================================================================
-// Notification Indicator (Shows in idle pill when notifications exist)
+// Notification phase
 // =============================================================================
 
 export type NotificationPhase = "idle" | "incoming" | "absorbing" | "showing";
 
-interface NotificationIndicatorProps {
-  count: number;
-  appName: string;
-  isNew?: boolean;
-  layoutId?: string;
-}
-
-export function NotificationIndicator({
-  count,
-  appName,
-  isNew = false,
-  layoutId = "notification-badge"
-}: NotificationIndicatorProps) {
-  if (count === 0) return null;
-
-  return (
-    <motion.div
-      {...(layoutId != null ? { layoutId } : {})}
-      className="flex items-center gap-1"
-      initial={notificationAnimations.badge.initial}
-      animate={{
-        ...notificationAnimations.badge.animate,
-        ...(isNew ? { scale: [1, 1.15, 1] } : {}),
-      }}
-      exit={notificationAnimations.badge.exit}
-      transition={notificationAnimations.spring}
-    >
-      {/* App icon */}
-      <div className={`w-5 h-5 rounded-full ${getAppColorSolid(appName)} flex items-center justify-center`}>
-        <span className="text-white text-[10px] font-bold uppercase">
-            {appName.charAt(0)}
-          </span>
-      </div>
-      {/* Count badge */}
-      <div className="bg-red-500 rounded-full px-1.5 min-w-[20px] h-[20px] flex items-center justify-center">
-        <span className="text-[11px] text-white font-medium">
-          {count > 9 ? "9+" : count}
-        </span>
-      </div>
-    </motion.div>
-  );
-}
 
 // =============================================================================
 // Notification Toast — Refined glass card with accent glow
