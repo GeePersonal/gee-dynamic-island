@@ -67,6 +67,11 @@ export const platformApi = {
       app_name?: string;
     } | null>("get_media_session");
   },
+
+  /** Current track's album art as a data: URL, or null if the player has none. */
+  async getMediaArtwork() {
+    return tauriInvoke<string | null>("get_media_artwork");
+  },
   async getMediaTimeline() {
     return tauriInvoke<{ position_ms: number; duration_ms: number; can_seek: boolean } | null>("get_media_timeline");
   },
@@ -151,6 +156,16 @@ export const platformApi = {
       is_battery_saver: boolean;
       has_battery: boolean;
     }>("get_battery_info");
+  },
+
+  async getConnectivityStatus() {
+    return tauriInvoke<{
+      ac_online: boolean | null;
+      wifi_connected: boolean;
+      wifi_ssid: string | null;
+      bluetooth_on: boolean | null;
+      bluetooth_devices: string[];
+    }>("get_connectivity_status");
   },
 
   async getSystemVolume() {

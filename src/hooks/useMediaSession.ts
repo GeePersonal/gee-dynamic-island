@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { platformApi } from "../lib/platform";
 import { useAdaptivePolling } from "./useAdaptivePolling";
 import { useGracefulDegradation } from "./useGracefulDegradation";
@@ -13,6 +13,23 @@ export interface MediaInfo {
   album?: string;
   isPlaying: boolean;
   appName?: string;
+  /** Album art as a data: URL, when the player provides one. */
+  artworkUrl?: string;
+}
+
+// Album art is fetched once per track, not every poll. Players often publish the
+// thumbnail a moment AFTER the title changes, so retry a few times before giving up.
+const ARTWORK_RETRY_DELAYS_MS = [0, 1200, 3500];
+const ARTWORK_CACHE_LIMIT = 20;
+const artworkCache = new Map<string, string>();
+
+function rememberArtwork(key: string, url: string) {
+  artworkCache.delete(key);
+  artworkCache.set(key, url);
+  if (artworkCache.size > ARTWORK_CACHE_LIMIT) {
+    const oldest = artworkCache.keys().next().value;
+    if (oldest !== undefined) artworkCache.delete(oldest);
+  }
 }
 
 export interface MediaTimeline {
@@ -309,8 +326,54 @@ export function useMediaSession(
     };
   }, [fetchMedia, getCurrentInterval, isDeepSleep, resetIdleTimer]);
 
+  // --- Album art: refetch only when the track changes.
+  const trackKey = media ? `${media.appName ?? ""}|${media.title}|${media.artist}` : null;
+  const [artwork, setArtwork] = useState<{ key: string; url: string } | null>(null);
+  useEffect(() => {
+    if (!trackKey) {
+      setArtwork(null);
+      return;
+    }
+    const cached = artworkCache.get(trackKey);
+    if (cached) {
+      setArtwork({ key: trackKey, url: cached });
+      return;
+    }
+    setArtwork(null);
+    let cancelled = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const attempt = (i: number) => {
+      if (cancelled || i >= ARTWORK_RETRY_DELAYS_MS.length) return;
+      timers.push(setTimeout(async () => {
+        try {
+          const url = await platformApi.getMediaArtwork();
+          if (cancelled) return;
+          if (url) {
+            rememberArtwork(trackKey, url);
+            setArtwork({ key: trackKey, url });
+          } else {
+            attempt(i + 1);
+          }
+        } catch {
+          if (!cancelled) attempt(i + 1);
+        }
+      }, ARTWORK_RETRY_DELAYS_MS[i]));
+    };
+    attempt(0);
+    return () => {
+      cancelled = true;
+      timers.forEach(clearTimeout);
+    };
+  }, [trackKey]);
+
+  const mediaWithArtwork = useMemo<MediaInfo | null>(() => {
+    if (!media) return null;
+    const artworkUrl = artwork && artwork.key === trackKey ? artwork.url : undefined;
+    return artworkUrl ? { ...media, artworkUrl } : media;
+  }, [media, artwork, trackKey]);
+
   return {
-    media,
+    media: mediaWithArtwork,
     recentSources,
     timeline,
     playbackInfo,

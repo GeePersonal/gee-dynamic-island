@@ -9,8 +9,8 @@ import { ACCENT_PRESETS } from "../../../hooks/useAppearance";
 import type { LayoutSettingsData } from "../../../hooks/useSettings";
 import { PerAppMixer } from "./PerAppMixer";
 import { AppearanceModule } from "./AppearanceModule";
+import { MATERIAL_LABELS } from "../materials";
 import { microInteractions, PILL_DURATION_FAST, PILL_DURATION_MEDIUM } from "../animations";
-import { fireAndForget } from "../../../lib/fireAndForget";
 import { useThrottledCommit } from "../../../hooks/useThrottledCommit";
 
 // =============================================================================
@@ -452,14 +452,9 @@ function DeviceSelector({ devices, currentDevice }: DeviceSelectorProps) {
 
 interface AppearanceControls {
   active: AppearanceSettings;
-  isEditing: boolean;
-  startEditing: () => void;
-  updateDraft: (changes: Partial<AppearanceSettings>) => void;
-  // These persist through the Rust backend and reject if the write fails; the
-  // signature used to claim `void`, which is what hid the unhandled rejection.
-  save: () => Promise<void>;
-  reset: () => Promise<void>;
-  discard: () => void;
+  /** Applies immediately and saves itself (debounced). */
+  update: (changes: Partial<AppearanceSettings>) => void;
+  reset: () => void;
 }
 
 interface MotionSettings {
@@ -507,12 +502,6 @@ export function QuickSettings({
   const [showMixer, setShowMixer] = useState(false);
   const [view, setView] = useState<"main" | "appearance">("main");
 
-  // Discard draft on unmount (tab switch, pill collapse)
-  useEffect(() => {
-    return () => {
-      appearance.discard();
-    };
-  }, [appearance.discard]);
 
   // Appearance sub-view
   if (view === "appearance") {
@@ -521,10 +510,10 @@ export function QuickSettings({
         settings={appearance.active}
         animationSpeed={motionSettings?.animationSpeed}
         onAnimationSpeedChange={motionSettings?.onAnimationSpeedChange}
-        onUpdate={appearance.updateDraft}
-        onSave={() => { fireAndForget(appearance.save(), "appearance save"); setView("main"); }}
-        onReset={() => { fireAndForget(appearance.reset(), "appearance reset"); setView("main"); }}
-        onBack={() => { appearance.discard(); setView("main"); }}
+        onUpdate={appearance.update}
+        onDone={() => setView("main")}
+        onReset={() => appearance.reset()}
+        onBack={() => setView("main")}
       />
     );
   }
@@ -536,7 +525,7 @@ export function QuickSettings({
       {/* Appearance row */}
       <motion.button
         className="w-full flex items-center gap-2.5 px-2 py-2 bg-white/5 rounded-lg hover:bg-white/[0.08] transition-colors"
-        onClick={() => { appearance.startEditing(); setView("appearance"); }}
+        onClick={() => setView("appearance")}
         aria-label="Open appearance settings"
         whileTap={{ scale: 0.98 }}
       >
@@ -547,7 +536,7 @@ export function QuickSettings({
         <div className="flex flex-col items-start flex-1 min-w-0">
           <span className="text-white/90 text-[12px] font-medium leading-tight">Appearance</span>
           <span className="text-white/35 text-[10px] leading-tight">
-            {appearance.active.mode === "island" ? "Island" : "Notch"} · {accentName} · {appearance.active.opacity}%
+            {appearance.active.mode === "island" ? "Island" : "Notch"} · {MATERIAL_LABELS[appearance.active.material]} · {accentName} · {appearance.active.opacity}%
           </span>
         </div>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" className="text-white/25 flex-shrink-0">
@@ -656,8 +645,8 @@ export function QuickSettings({
               </button>
             ))}
           </div>
-          <div className="grid grid-cols-3 gap-1 mt-1">
-            {(["media", "battery", "notifications"] as const).map((indicatorKey) => (
+          <div className="grid grid-cols-2 gap-1 mt-1">
+            {(["media", "notifications"] as const).map((indicatorKey) => (
               <button
                 key={indicatorKey}
                 type="button"
@@ -712,7 +701,7 @@ export function QuickSettings({
         enabled={autoStartEnabled}
         onToggle={onAutoStartToggle}
         label="Start with Windows"
-        description="Launch PILLAR when you log in"
+        description="Launch GEE when you log in"
       />
     </div>
   );
