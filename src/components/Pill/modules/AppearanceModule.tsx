@@ -1,8 +1,10 @@
 import { motion } from "motion/react";
 import { useState } from "react";
 import type { AppearanceSettings, PillMode } from "../../../hooks/useAppearance";
-import { ACCENT_PRESETS } from "../../../hooks/useAppearance";
+import { ACCENT_PRESETS, PILL_MATERIALS } from "../../../hooks/useAppearance";
 import { microInteractions } from "../animations";
+import { MATERIAL_LABELS, getMaterialPreview } from "../materials";
+import { PillBot } from "../mascot/PillBot";
 
 const SPEED_PRESETS = [
   { label: "0.5x", value: 0.5 },
@@ -16,17 +18,18 @@ interface AppearanceModuleProps {
   settings: AppearanceSettings;
   animationSpeed?: number;
   onAnimationSpeedChange?: (speed: number) => void;
+  /** Applies (and saves) immediately. */
   onUpdate: (changes: Partial<AppearanceSettings>) => void;
-  onSave: () => void;
+  onDone: () => void;
   onReset: () => void;
   onBack: () => void;
 }
 
-export function AppearanceModule({ settings, animationSpeed = 1.0, onAnimationSpeedChange, onUpdate, onSave, onReset, onBack }: AppearanceModuleProps) {
+export function AppearanceModule({ settings, animationSpeed = 1.0, onAnimationSpeedChange, onUpdate, onDone, onReset, onBack }: AppearanceModuleProps) {
   const [hoveredMode, setHoveredMode] = useState<PillMode | null>(null);
 
   return (
-    <div className="flex flex-col gap-2.5 h-full">
+    <div className="flex flex-col gap-2.5 min-h-full">
       {/* Header */}
       <div className="flex items-center gap-2">
         <motion.button
@@ -98,6 +101,68 @@ export function AppearanceModule({ settings, animationSpeed = 1.0, onAnimationSp
         </div>
       </div>
 
+      {/* Texture picker — each swatch is a live mini pill in that material */}
+      <div className="flex flex-col gap-1">
+        <span className="text-white/50 text-[10px] uppercase tracking-wider font-medium">Texture</span>
+        <div className="grid grid-cols-4 gap-1.5">
+          {PILL_MATERIALS.map((material) => {
+            const isSelected = settings.material === material;
+            const preview = getMaterialPreview(material, settings.accentColor);
+            return (
+              <motion.button
+                key={material}
+                type="button"
+                className={`flex flex-col items-center gap-1 py-1.5 rounded-lg transition-colors ${
+                  isSelected ? "bg-white/[0.12] ring-1 ring-white/25" : "bg-white/5 hover:bg-white/[0.08]"
+                }`}
+                onClick={() => onUpdate({ material })}
+                aria-label={`${MATERIAL_LABELS[material]} texture`}
+                aria-pressed={isSelected}
+                whileTap={{ scale: 0.95 }}
+              >
+                <div
+                  className="w-[46px] h-[14px] rounded-full"
+                  style={{
+                    background: preview.background,
+                    border: preview.border,
+                    boxShadow: preview.boxShadow ?? "0 2px 6px rgba(0,0,0,0.35)",
+                  }}
+                />
+                <span className={`text-[10px] font-medium ${isSelected ? "text-white" : "text-white/55"}`}>
+                  {MATERIAL_LABELS[material]}
+                </span>
+              </motion.button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Mascot toggle */}
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <PillBot mood={settings.mascot ? "wave" : "sleep"} accent={settings.accentColor} size={22} />
+          <div className="flex flex-col">
+            <span className="text-white/50 text-[10px] uppercase tracking-wider font-medium">Gee the Robot</span>
+            <span className="text-white/30 text-[9px]">Lives in the pill, naps when you're away</span>
+          </div>
+        </div>
+        <motion.button
+          className={`w-8 h-4 rounded-full relative transition-colors flex-shrink-0 ${
+            settings.mascot ? "bg-white/30" : "bg-white/10"
+          }`}
+          onClick={() => onUpdate({ mascot: !settings.mascot })}
+          aria-label={settings.mascot ? "Hide Gee the robot" : "Show Gee the robot"}
+          aria-pressed={settings.mascot}
+          whileTap={{ scale: 0.95 }}
+        >
+          <motion.div
+            className="w-3 h-3 rounded-full bg-white absolute top-0.5"
+            animate={{ left: settings.mascot ? 17 : 2 }}
+            transition={{ type: "spring", stiffness: 500, damping: 30 }}
+          />
+        </motion.button>
+      </div>
+
       {/* Transparency slider */}
       <div className="flex flex-col gap-1">
         <div className="flex items-center justify-between">
@@ -144,7 +209,7 @@ export function AppearanceModule({ settings, animationSpeed = 1.0, onAnimationSp
                     ? `0 0 0 2px rgba(0,0,0,0.5), 0 0 0 3.5px rgba(255,255,255,0.4)`
                     : "0 0 0 1px rgba(255,255,255,0.1)",
                 }}
-                onClick={() => onUpdate({ accentColor: preset.value })}
+                onClick={() => onUpdate({ accentColor: preset.value, useAlbumAccent: false })}
                 whileHover={{ scale: 1.15 }}
                 whileTap={{ scale: 0.9 }}
                 aria-label={`${preset.name} accent color`}
@@ -193,7 +258,7 @@ export function AppearanceModule({ settings, animationSpeed = 1.0, onAnimationSp
       <div className="flex items-center justify-between">
         <div className="flex flex-col">
           <span className="text-white/50 text-[10px] uppercase tracking-wider font-medium">Album Art Accent</span>
-          <span className="text-white/30 text-[9px]">Use album colors as accent</span>
+          <span className="text-white/30 text-[9px]">Use album colors as accent · picking a color turns this off</span>
         </div>
         <motion.button
           className={`w-8 h-4 rounded-full relative transition-colors ${
@@ -227,11 +292,11 @@ export function AppearanceModule({ settings, animationSpeed = 1.0, onAnimationSp
         </motion.button>
         <motion.button
           className="flex-1 py-1.5 rounded-md bg-white/15 text-white/90 text-[11px] font-medium hover:bg-white/20 transition-colors"
-          onClick={onSave}
-          aria-label="Save appearance settings"
+          onClick={onDone}
+          aria-label="Done — changes are saved automatically"
           {...microInteractions.button}
         >
-          Save
+          Done
         </motion.button>
       </div>
     </div>
