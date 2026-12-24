@@ -19,6 +19,8 @@ interface UsePrismAIReturn {
   setActionMode: (enabled: boolean) => void;
   setActions: (actions: PrismAction[] | ((prev: PrismAction[]) => PrismAction[])) => void;
   clearChat: () => void;
+  /** Adds an assistant-side note to the chat (e.g. the result of an approved action). */
+  appendAssistantMessage: (content: string) => void;
   sendMessage: (message: string) => Promise<void>;
 }
 
@@ -150,6 +152,12 @@ export function usePrismAI(source: PrismContextSource): UsePrismAIReturn {
     }
   }, []);
 
+  const appendAssistantMessage = useCallback((content: string) => {
+    const text = truncate(content.trim(), MAX_MESSAGE_CHARS);
+    if (!text) return;
+    setMessages((prev) => trimMessages([...prev, createMessage("assistant", text)]));
+  }, []);
+
   const sendMessage = useCallback(async (message: string) => {
     const trimmedMessage = truncate(message.trim(), MAX_MESSAGE_CHARS);
     if (!trimmedMessage || inFlightRef.current) return;
@@ -277,6 +285,7 @@ export function usePrismAI(source: PrismContextSource): UsePrismAIReturn {
     setActionMode,
     setActions,
     clearChat,
+    appendAssistantMessage,
     sendMessage,
   };
 }

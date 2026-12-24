@@ -23,6 +23,8 @@ function statusLabel(status: ProductivityState["status"]): string | null {
 interface ProductivityModuleProps {
   state: ProductivityState;
   onAddTask: (title: string) => void;
+  /** Opens a task's linked GitHub issue/PR in the browser. */
+  onOpenTaskLink: (url: string) => void;
   onToggleTask: (taskId: string) => void;
   onRemoveTask: (taskId: string) => void;
   onClearCompleted: () => void;
@@ -38,6 +40,7 @@ interface ProductivityModuleProps {
 export function ProductivityModule({
   state,
   onAddTask,
+  onOpenTaskLink,
   onToggleTask,
   onRemoveTask,
   onClearCompleted,
@@ -159,6 +162,16 @@ export function ProductivityModule({
                 <span className={`text-[12px] flex-1 ${task.completed ? "line-through text-white/45" : "text-white/85"}`}>
                   {task.title}
                 </span>
+                {task.link && (
+                  <button
+                    type="button"
+                    title={`Open ${task.link.label} on GitHub`}
+                    className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-white/70 hover:text-white hover:bg-white/20 max-w-[45%] truncate flex-shrink-0"
+                    onClick={() => onOpenTaskLink(task.link!.url)}
+                  >
+                    {task.link.label}
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`text-[10px] hover:text-white ${pendingRemoveTaskId === task.id ? "text-red-300" : "text-white/60"}`}
