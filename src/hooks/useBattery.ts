@@ -17,6 +17,8 @@ interface UseBatteryReturn {
   battery: BatteryInfo;
   isLow: boolean;        // true when <= 15%
   isCritical: boolean;   // true when <= 5%
+  /** Fetch now instead of waiting for the next poll (e.g. charger just plugged in). */
+  refresh: () => void;
 }
 
 // =============================================================================
@@ -131,5 +133,6 @@ export function useBattery(pollInterval = 60000): UseBatteryReturn {
     battery,
     isLow: battery.hasBattery && !battery.isCharging && battery.percent <= 15,
     isCritical: battery.hasBattery && !battery.isCharging && battery.percent <= 5,
+    refresh: fetchBattery,
   };
 }
