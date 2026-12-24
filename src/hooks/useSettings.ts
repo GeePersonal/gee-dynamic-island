@@ -10,6 +10,8 @@ export interface AppearanceSettingsData {
   opacity: number;
   accent_color: string;
   use_album_accent: boolean;
+  material: string;
+  mascot: boolean;
 }
 
 export interface MotionSettingsData {
@@ -51,12 +53,17 @@ export interface AppSettings {
   layout: LayoutSettingsData;
 }
 
+/** Dispatched on window after settings are saved outside useSettings (e.g. by useAppearance). */
+export const SETTINGS_CHANGED_EVENT = "pillar:settings-changed";
+
 export const SETTINGS_DEFAULTS: AppSettings = {
   appearance: {
     mode: "island",
     opacity: 94,
     accent_color: "#EB0028",
     use_album_accent: true,
+    material: "glass",
+    mascot: true,
   },
   motion: {
     animation_speed: 1.0,
@@ -149,6 +156,15 @@ export function useSettings(): UseSettingsReturn {
 
   useEffect(() => {
     load();
+  }, [load]);
+
+  // useAppearance persists the appearance block on its own (load → patch → save).
+  // Without re-syncing, this hook's in-memory copy goes stale and the next
+  // update() here would write the OLD appearance back over the user's choice.
+  useEffect(() => {
+    const onExternalChange = () => { void load(); };
+    window.addEventListener(SETTINGS_CHANGED_EVENT, onExternalChange);
+    return () => window.removeEventListener(SETTINGS_CHANGED_EVENT, onExternalChange);
   }, [load]);
 
   const update = useCallback(async (patch: DeepPartial<AppSettings>) => {

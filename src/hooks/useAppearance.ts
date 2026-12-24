@@ -1,14 +1,21 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { tauriInvoke } from "../lib/tauri";
-import type { AppSettings } from "./useSettings";
+import { SETTINGS_CHANGED_EVENT, type AppSettings, type AppearanceSettingsData } from "./useSettings";
 
 export type PillMode = "island" | "notch";
+
+/** Pill surface texture. See components/Pill/materials.tsx for how each one renders. */
+export type PillMaterial = "glass" | "matte" | "grain" | "titanium" | "carbon" | "aurora" | "neon";
+
+export const PILL_MATERIALS: PillMaterial[] = ["glass", "matte", "grain", "titanium", "carbon", "aurora", "neon"];
 
 export interface AppearanceSettings {
   mode: PillMode;
   opacity: number;
   accentColor: string;
   useAlbumAccent: boolean;
+  material: PillMaterial;
+  mascot: boolean;
 }
 
 export const APPEARANCE_DEFAULTS: AppearanceSettings = {
@@ -16,7 +23,32 @@ export const APPEARANCE_DEFAULTS: AppearanceSettings = {
   opacity: 94,
   accentColor: "#EB0028",
   useAlbumAccent: true,
+  material: "glass",
+  mascot: true,
 };
+
+function toMaterial(value: unknown): PillMaterial {
+  return PILL_MATERIALS.includes(value as PillMaterial) ? (value as PillMaterial) : APPEARANCE_DEFAULTS.material;
+}
+
+function toBackend(a: AppearanceSettings): AppearanceSettingsData {
+  return {
+    mode: a.mode,
+    opacity: a.opacity,
+    accent_color: a.accentColor,
+    use_album_accent: a.useAlbumAccent,
+    material: a.material,
+    mascot: a.mascot,
+  };
+}
+
+/** Debounce for persisting appearance changes (slider drags fire many updates). */
+const PERSIST_DEBOUNCE_MS = 400;
+
+/** Tell useSettings to re-read from disk so its in-memory copy isn't stale. */
+function announceSaved() {
+  window.dispatchEvent(new Event(SETTINGS_CHANGED_EVENT));
+}
 
 export const ACCENT_PRESETS = [
   { name: "Red", value: "#EB0028" },
@@ -57,8 +89,11 @@ async function migrateLocalStorage(): Promise<Partial<AppearanceSettings> | null
 
 export function useAppearance() {
   const [saved, setSaved] = useState<AppearanceSettings>(APPEARANCE_DEFAULTS);
-  const [draft, setDraft] = useState<AppearanceSettings | null>(null);
   const [isLoaded, setIsLoaded] = useState(false);
+  // What is actually on disk (rollback target if a save fails).
+  const lastPersistedRef = useRef<AppearanceSettings>(APPEARANCE_DEFAULTS);
+  // Set once the user changes something, so a slow initial load can't clobber it.
+  const touchedRef = useRef(false);
 
   // Load from Rust backend on mount
   useEffect(() => {
@@ -77,16 +112,21 @@ export function useAppearance() {
               opacity: loaded.appearance.opacity ?? APPEARANCE_DEFAULTS.opacity,
               accentColor: loaded.appearance.accent_color || APPEARANCE_DEFAULTS.accentColor,
               useAlbumAccent: loaded.appearance.use_album_accent ?? true,
+              material: toMaterial(loaded.appearance.material),
+              mascot: loaded.appearance.mascot ?? APPEARANCE_DEFAULTS.mascot,
             }
           : APPEARANCE_DEFAULTS;
 
         // If we migrated localStorage data, merge it and save
-        if (migrated) {
+        lastPersistedRef.current = fromBackend;
+        if (touchedRef.current) {
+          // The user already changed something while we were loading; keep it.
+        } else if (migrated) {
           const merged = { ...fromBackend, ...migrated };
           setSaved(merged);
           // Save migrated data to Rust backend
           const fullSettings = loaded || {
-            appearance: { mode: "island", opacity: 94, accent_color: "#EB0028", use_album_accent: true },
+            appearance: toBackend(APPEARANCE_DEFAULTS),
             motion: { animation_speed: 1.0, reduced_motion_override: "system" },
             behavior: { launch_at_startup: false, pause_other_sessions: false },
             timer: { last_custom_label: "", last_custom_minutes: 25 },
@@ -95,13 +135,10 @@ export function useAppearance() {
               idle_indicators: { media: true, battery: true, notifications: true },
             },
           };
-          fullSettings.appearance = {
-            mode: merged.mode,
-            opacity: merged.opacity,
-            accent_color: merged.accentColor,
-            use_album_accent: merged.useAlbumAccent,
-          };
+          fullSettings.appearance = toBackend(merged);
           await tauriInvoke("save_settings", { settings: fullSettings });
+          lastPersistedRef.current = merged;
+          announceSaved();
         } else {
           setSaved(fromBackend);
         }
@@ -115,71 +152,68 @@ export function useAppearance() {
     return () => { mounted = false; };
   }, []);
 
-  const isEditing = draft !== null;
-  const active = draft ?? saved;
+  // Appearance changes apply instantly and persist on their own (debounced so the
+  // transparency slider doesn't write on every tick). There used to be a draft that
+  // only stuck if the user pressed Save at the bottom of the panel — closing the
+  // panel or collapsing the pill silently threw the change away.
+  const savedRef = useRef(saved);
+  savedRef.current = saved;
+  const pendingRef = useRef<AppearanceSettings | null>(null);
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const startEditing = useCallback(() => {
-    setDraft({ ...saved });
-  }, [saved]);
-
-  const updateDraft = useCallback((changes: Partial<AppearanceSettings>) => {
-    setDraft((prev) => (prev ? { ...prev, ...changes } : null));
-  }, []);
-
-  const save = useCallback(async () => {
-    if (draft) {
-      const previous = saved;
-      setSaved(draft);
-      setDraft(null);
-      try {
-        // Save to Rust backend
-        const loaded = await tauriInvoke<AppSettings>("load_settings");
-        if (loaded) {
-          loaded.appearance = {
-            mode: draft.mode,
-            opacity: draft.opacity,
-            accent_color: draft.accentColor,
-            use_album_accent: draft.useAlbumAccent,
-          };
-          await tauriInvoke("save_settings", { settings: loaded });
-        }
-      } catch (e) {
-        // Persist failed: undo the optimistic UI so the user isn't left with
-        // settings that silently revert on next launch.
-        console.warn("[useAppearance] Failed to save appearance", e);
-        setSaved(previous);
-        setDraft(draft);
-        throw e;
-      }
-    }
-  }, [draft, saved]);
-
-  const reset = useCallback(async () => {
-    const defaults = { ...APPEARANCE_DEFAULTS };
-    const previous = saved;
-    setSaved(defaults);
-    setDraft(null);
+  const persist = useCallback(async (next: AppearanceSettings) => {
     try {
       const loaded = await tauriInvoke<AppSettings>("load_settings");
       if (loaded) {
-        loaded.appearance = {
-          mode: defaults.mode,
-          opacity: defaults.opacity,
-          accent_color: defaults.accentColor,
-          use_album_accent: defaults.useAlbumAccent,
-        };
+        loaded.appearance = toBackend(next);
         await tauriInvoke("save_settings", { settings: loaded });
+        lastPersistedRef.current = next;
+        announceSaved();
       }
     } catch (e) {
-      console.warn("[useAppearance] Failed to reset appearance", e);
-      setSaved(previous);
-      throw e;
+      // Write failed: roll the UI back to what's actually on disk rather than
+      // showing a look that will vanish on next launch (unless newer edits are queued).
+      console.warn("[useAppearance] Failed to save appearance; reverting", e);
+      if (pendingRef.current === null) {
+        savedRef.current = lastPersistedRef.current;
+        setSaved(lastPersistedRef.current);
+      }
     }
-  }, [saved]);
-
-  const discard = useCallback(() => {
-    setDraft(null);
   }, []);
 
-  return { active, isEditing, isLoaded, startEditing, updateDraft, save, reset, discard };
+  const flush = useCallback(() => {
+    if (persistTimerRef.current) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    const next = pendingRef.current;
+    pendingRef.current = null;
+    if (next) void persist(next);
+  }, [persist]);
+
+  const update = useCallback((changes: Partial<AppearanceSettings>) => {
+    touchedRef.current = true;
+    const next = { ...savedRef.current, ...changes };
+    savedRef.current = next;
+    pendingRef.current = next;
+    setSaved(next);
+    if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
+    persistTimerRef.current = setTimeout(flush, PERSIST_DEBOUNCE_MS);
+  }, [flush]);
+
+  // Never lose a pending change when the app closes.
+  useEffect(() => {
+    window.addEventListener("beforeunload", flush);
+    return () => {
+      window.removeEventListener("beforeunload", flush);
+      flush();
+    };
+  }, [flush]);
+
+  const reset = useCallback(() => {
+    update({ ...APPEARANCE_DEFAULTS });
+    flush();
+  }, [update, flush]);
+
+  return { active: saved, isLoaded, update, reset };
 }

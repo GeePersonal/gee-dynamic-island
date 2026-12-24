@@ -210,44 +210,8 @@ export const pillDimensions = {
     height: 36,
     borderRadius: 18,
   },
-  // Wider idle state when battery icon is shown (icon only, no %)
-  idleWithBattery: {
-    width: 148,
-    height: 36,
-    borderRadius: 18,
-  },
-  // Wider idle state when notifications are present
-  idleWithNotifications: {
-    width: 170,
-    height: 36,
-    borderRadius: 18,
-  },
-  // Battery icon + notifications both present
-  idleWithBatteryAndNotifications: {
-    width: 196,
-    height: 36,
-    borderRadius: 18,
-  },
   hover: {
     width: 160,
-    height: 40,
-    borderRadius: 20,
-  },
-  // Hover with battery (icon + % text visible on hover)
-  hoverWithBattery: {
-    width: 200,
-    height: 40,
-    borderRadius: 20,
-  },
-  // Wider hover state when notifications are present
-  hoverWithNotifications: {
-    width: 200,
-    height: 40,
-    borderRadius: 20,
-  },
-  // Battery + notifications both present on hover
-  hoverWithBatteryAndNotifications: {
-    width: 240,
     height: 40,
     borderRadius: 20,
   },
@@ -257,6 +221,17 @@ export const pillDimensions = {
     borderRadius: 28,
   },
 } as const;
+
+// Gap between the top edge of the screen and the pill so it floats rather than
+// hugging the bezel. Island mode only — notch mode stays flush with the top.
+export const PILL_TOP_GAP = 4;
+
+// Transparent room the window keeps around the collapsed pill. The window is
+// sized for the HOVER dimensions plus these margins so neither the hover growth
+// nor the drop shadow is ever clipped — a clipped shadow shows up as a visible
+// box around the pill. Keep these >= the shadow extents in Pill.tsx.
+export const PILL_WINDOW_MARGIN_X = 30;
+export const PILL_WINDOW_MARGIN_BOTTOM = 24;
 
 // Dimension tokens for consistent reference
 export const PILL_WIDTH_IDLE = pillDimensions.idle.width;
@@ -325,8 +300,12 @@ export function getPillTargetStyle(
   state: PillVisualState,
   options: {
     hasMedia?: boolean;
+    /** Gee the robot occupies the left flank (and replaces the media bars). */
+    hasMascot?: boolean;
+    /** Battery ring on the right flank. */
     hasBattery?: boolean;
-    hasNotifications?: boolean;
+    /** A connect/disconnect moment (charger, Wi-Fi, Bluetooth) is showing in the centre. */
+    hasActivity?: boolean;
   } = {}
 ): { width: number; height: number; borderRadius: number; blur: number; shadow: number } {
   if (state === "expanded") {
@@ -337,16 +316,20 @@ export function getPillTargetStyle(
   const isHover = state === "hover";
   const base = isHover ? pillDimensions.hover : pillDimensions.idle;
 
-  // Compute extra width needed for each active indicator
-  let extraWidth = 0;
-  if (options.hasMedia) extraWidth += 32;
-  if (options.hasBattery) extraWidth += isHover ? 40 : 28;
-  if (options.hasNotifications) extraWidth += isHover ? 40 : 50;
-  // When both battery and notifications share the right slot, reduce for shared gap space
-  if (options.hasBattery && options.hasNotifications && !isHover) extraWidth -= 2;
+  // The clock is pinned to the pill's centre, so the pill grows SYMMETRICALLY:
+  // each side gets room for the widest flank indicator (robot or media bars on the
+  // left, battery ring on the right). Growing only one side pushed the clock off-centre.
+  const sideExtra = Math.max(
+    options.hasMascot ? 28 : 0,
+    options.hasMedia ? 22 : 0,
+    options.hasBattery ? 22 : 0,
+  );
+
+  // Connect/disconnect moments need more room in the centre than the clock does.
+  const centreExtra = options.hasActivity ? 84 : 0;
 
   return {
-    width: base.width + extraWidth,
+    width: base.width + sideExtra * 2 + centreExtra,
     height: base.height,
     borderRadius: base.borderRadius,
     blur: isHover ? 14 : 10,
@@ -354,7 +337,7 @@ export function getPillTargetStyle(
   };
 }
 
-// Idle pill slot animations (media, timer, notification badge) — enter/exit when active or turned off
+// Idle pill slot animations (media, timer) — enter/exit when active or turned off
 export const idleSlotAnimations = {
   left: {
     initial: prefersReducedMotion ? { opacity: 0 } : { opacity: 0, x: -10 },
